@@ -8,6 +8,6 @@ include $(THEOS)/makefiles/common.mk
 TWEAK_NAME = eptest
 eptest_FILES = Tweak.x
 eptest_CFLAGS = -fobjc-arc
-eptest_FRAMEWORKS = AudioToolbox
+eptest_FRAMEWORKS = UIKit
 
 include $(THEOS_MAKE_PATH)/tweak.mk
