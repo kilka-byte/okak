@@ -5,9 +5,9 @@ INSTALL_TARGET_PROCESSES = SpringBoard
 
 include $(THEOS)/makefiles/common.mk
 
-TWEAK_NAME = eptest
-eptest_FILES = Tweak.x
-eptest_CFLAGS = -fobjc-arc
-eptest_FRAMEWORKS = UIKit
+TWEAK_NAME = EdgePanel
+EdgePanel_FILES = Tweak.x
+EdgePanel_CFLAGS = -fobjc-arc -Wno-deprecated-declarations
+EdgePanel_FRAMEWORKS = UIKit
 
 include $(THEOS_MAKE_PATH)/tweak.mk
