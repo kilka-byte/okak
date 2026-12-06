@@ -1,6 +1,6 @@
 Package: com.ilya.eptest
 Name: eptest
-Version: 0.0.7
+Version: 0.0.9
 Architecture: iphoneos-arm
 Description: An awesome MobileSubstrate tweak!
 Maintainer: ilya
