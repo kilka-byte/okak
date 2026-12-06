@@ -1,0 +1,20 @@
+name: build
+on: [workflow_dispatch, push]
+jobs:
+  build:
+    runs-on: macos-14
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Theos
+        run: |
+          git clone --recursive --depth=1 https://github.com/theos/theos.git $HOME/theos
+          git clone --depth=1 https://github.com/theos/sdks.git $HOME/sdks
+          cp -R $HOME/sdks/iPhoneOS16.5.sdk $HOME/theos/sdks/
+          brew install ldid dpkg
+          echo "THEOS=$HOME/theos" >> $GITHUB_ENV
+      - name: Build
+        run: make clean package FINALPACKAGE=1
+      - uses: actions/upload-artifact@v4
+        with:
+          name: debs
+          path: packages/*.deb
