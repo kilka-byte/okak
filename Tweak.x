@@ -5,10 +5,11 @@
 #import <os/log.h>
 #include <unistd.h>
 #include <fcntl.h>
+#include <stdio.h>
 
-// ---- safety: kill-switch + crash-loop guard ----
-// Файл /var/mobile/Library/Caches/ep_off отключает твик.
-// Если прошлый запуск SpringBoard не прожил 20 сек, твик отключается сам.
+// ---- safety ----
+// /var/mobile/Library/Caches/ep_off  -> твик не загружается.
+// ep_loading хранит число подряд неудачных запусков (SpringBoard не прожил 20 сек).
 #define EP_OFF_FILE   "/var/mobile/Library/Caches/ep_off"
 #define EP_GUARD_FILE "/var/mobile/Library/Caches/ep_loading"
 #define EPLog(fmt, ...) os_log(OS_LOG_DEFAULT, "[EdgePanel] " fmt, ##__VA_ARGS__)
@@ -48,6 +49,23 @@ typedef NS_ENUM(NSInteger, EPSide) { EPSideLeft = 0, EPSideRight = 1, EPSideBoth
 + (instancetype)defaultWorkspace;
 - (BOOL)openApplicationWithBundleID:(NSString *)bundleID;
 @end
+
+static UIWindowScene *EPFindScene(void) {
+    UIApplication *app = UIApplication.sharedApplication;
+    UIWindowScene *s = nil;
+    if ([app respondsToSelector:@selector(windowSceneManager)]) {
+        id mgr = [(SpringBoard *)app windowSceneManager];
+        if ([mgr respondsToSelector:@selector(activeDisplayWindowScene)]) {
+            s = (UIWindowScene *)[mgr activeDisplayWindowScene];
+        }
+    }
+    if (!s) {
+        for (UIScene *c in app.connectedScenes) {
+            if ([c isKindOfClass:UIWindowScene.class]) { s = (UIWindowScene *)c; break; }
+        }
+    }
+    return s;
+}
 
 // ---- window that only catches touches on our own views ----
 @interface EPWindow : UIWindow
@@ -107,7 +125,7 @@ typedef NS_ENUM(NSInteger, EPSide) { EPSideLeft = 0, EPSideRight = 1, EPSideBoth
     id v;
     v = [d objectForKey:@"side"];        self.side        = v ? (EPSide)[v integerValue] : EPSideRight;
     v = [d objectForKey:@"zoneHeight"];  self.zoneHeight  = v ? [v doubleValue] : 220;
-    v = [d objectForKey:@"zoneWidth"];   self.zoneWidth   = v ? [v doubleValue] : 18;
+    v = [d objectForKey:@"zoneWidth"];   self.zoneWidth   = v ? [v doubleValue] : 24;
     v = [d objectForKey:@"verticalPos"]; self.verticalPos = v ? [v doubleValue] : 0.45;
     v = [d objectForKey:@"panelWidth"];  self.panelWidth  = v ? [v doubleValue] : 64;
     v = [d objectForKey:@"iconSize"];    self.iconSize    = v ? [v doubleValue] : 44;
@@ -120,38 +138,42 @@ typedef NS_ENUM(NSInteger, EPSide) { EPSideLeft = 0, EPSideRight = 1, EPSideBoth
 }
 
 - (void)start {
+    if (self.window) return;
     [self loadPrefs];
-    SpringBoard *sb = (SpringBoard *)UIApplication.sharedApplication;
-    UIWindowScene *scene = (UIWindowScene *)sb.windowSceneManager.activeDisplayWindowScene;
+    UIWindowScene *scene = EPFindScene();
     if (!scene) {
-        if (++self.attempts < 30) {
+        self.attempts++;
+        if (self.attempts % 5 == 1) EPLog("start: no scene yet (attempt %ld)", (long)self.attempts);
+        if (self.attempts < 40) {
             dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 1 * NSEC_PER_SEC), dispatch_get_main_queue(), ^{ [self start]; });
+        } else {
+            EPLog("start: gave up, no scene");
         }
         return;
     }
-    EPLog("start: scene ok (attempt %ld)", (long)self.attempts);
-    if (!self.window) {
-        self.window = [[EPWindow alloc] initWithWindowScene:scene];
-        self.window.windowLevel = 20000;
-        self.window.backgroundColor = UIColor.clearColor;
-        self.window.rootViewController = [EPRootViewController new];
+    EPLog("start: scene %{public}@ (attempt %ld)", NSStringFromClass(scene.class), (long)self.attempts);
+    self.window = [[EPWindow alloc] initWithWindowScene:scene];
+    self.window.windowLevel = 20000;
+    self.window.backgroundColor = UIColor.clearColor;
+    self.window.rootViewController = [EPRootViewController new];
 
-        __weak EPController *weakSelf = self;
-        int tok;
-        notify_register_dispatch(EP_NOTIFY, &tok, dispatch_get_main_queue(), ^(int t) { [weakSelf reload]; });
-        self.notifyToken = tok;
-        notify_register_dispatch("com.apple.springboard.lockstate", &tok, dispatch_get_main_queue(), ^(int t) { [weakSelf updateLockState]; });
-        self.lockToken = tok;
-    }
+    __weak EPController *weakSelf = self;
+    int tok;
+    notify_register_dispatch(EP_NOTIFY, &tok, dispatch_get_main_queue(), ^(int t) { [weakSelf reload]; });
+    self.notifyToken = tok;
+    notify_register_dispatch("com.apple.springboard.lockstate", &tok, dispatch_get_main_queue(), ^(int t) { [weakSelf lockChanged]; });
+    self.lockToken = tok;
+
     self.window.hidden = NO;
     [self rebuild];
-    [self updateLockState];
-    EPLog("start: done");
+    EPLog("start: done, window visible");
 }
 
-- (void)updateLockState {
+// скрываем окно только по событию блокировки; начальное состояние не читаем
+- (void)lockChanged {
     uint64_t state = 0;
     notify_get_state(self.lockToken, &state);
+    EPLog("lockstate = %llu", state);
     self.window.hidden = (state != 0);
     if (state != 0) [self closeAnimated:NO];
 }
@@ -183,6 +205,14 @@ typedef NS_ENUM(NSInteger, EPSide) { EPSideLeft = 0, EPSideRight = 1, EPSideBoth
         z.backgroundColor = [UIColor colorWithWhite:0 alpha:0.01];
         UIPanGestureRecognizer *pan = [[UIPanGestureRecognizer alloc] initWithTarget:self action:@selector(zonePan:)];
         [z addGestureRecognizer:pan];
+        [z addGestureRecognizer:[[UITapGestureRecognizer alloc] initWithTarget:self action:@selector(zoneTap:)]];
+        // тонкая "ручка" на краю, чтобы было видно, где жест
+        UIView *handle = [UIView new];
+        handle.tag = 999;
+        handle.userInteractionEnabled = NO;
+        handle.backgroundColor = [UIColor colorWithWhite:1 alpha:0.45];
+        handle.layer.cornerRadius = 2;
+        [z addSubview:handle];
         [root addSubview:z];
         [self.zones addObject:z];
     }
@@ -246,6 +276,10 @@ typedef NS_ENUM(NSInteger, EPSide) { EPSideLeft = 0, EPSideRight = 1, EPSideBoth
         CGFloat y = MAX(40, MIN(b.size.height * self.verticalPos - h / 2, b.size.height - h - 40));
         CGFloat x = z.tag == EPSideLeft ? 0 : b.size.width - self.zoneWidth;
         z.frame = CGRectMake(x, y, self.zoneWidth, h);
+        UIView *handle = [z viewWithTag:999];
+        CGFloat hh = MIN(70, h);
+        CGFloat hx = z.tag == EPSideLeft ? 2 : self.zoneWidth - 6;
+        handle.frame = CGRectMake(hx, (h - hh) / 2, 4, hh);
     }
     EPSide s = self.openSide >= 0 ? (EPSide)self.openSide : (self.side == EPSideBoth ? EPSideRight : self.side);
     self.panel.transform = CGAffineTransformIdentity;
@@ -268,9 +302,17 @@ typedef NS_ENUM(NSInteger, EPSide) { EPSideLeft = 0, EPSideRight = 1, EPSideBoth
     EPSide side = (EPSide)g.view.tag;
     CGPoint t = [g translationInView:g.view];
     CGFloat inward = side == EPSideLeft ? t.x : -t.x;
-    if (inward > 24 && self.openSide < 0) {
+    if (inward > 16 && self.openSide < 0) {
         g.enabled = NO; g.enabled = YES;
+        EPLog("open by pan");
         [self openSide:side];
+    }
+}
+
+- (void)zoneTap:(UITapGestureRecognizer *)g {
+    if (self.openSide < 0) {
+        EPLog("open by tap");
+        [self openSide:(EPSide)g.view.tag];
     }
 }
 
@@ -289,6 +331,7 @@ typedef NS_ENUM(NSInteger, EPSide) { EPSideLeft = 0, EPSideRight = 1, EPSideBoth
 - (void)appTapped:(UIButton *)b {
     if ((NSUInteger)b.tag >= self.apps.count) return;
     NSString *bid = self.apps[b.tag];
+    EPLog("launch %{public}@", bid);
     [self closeAnimated:YES];
     SpringBoard *sb = (SpringBoard *)UIApplication.sharedApplication;
     if ([sb respondsToSelector:@selector(launchApplicationWithIdentifier:suspended:)]) {
@@ -333,7 +376,7 @@ typedef NS_ENUM(NSInteger, EPSide) { EPSideLeft = 0, EPSideRight = 1, EPSideBoth
 
 @end
 
-// ---- hook: start once SpringBoard is up ----
+// ---- hook: запуск после старта SpringBoard ----
 %hook SpringBoard
 - (void)applicationDidFinishLaunching:(id)application {
     %orig;
@@ -345,22 +388,30 @@ typedef NS_ENUM(NSInteger, EPSide) { EPSideLeft = 0, EPSideRight = 1, EPSideBoth
 %end
 
 %ctor {
-    if (access(EP_OFF_FILE, F_OK) == 0) { EPLog("disabled by kill-switch file"); return; }
-    if (access(EP_GUARD_FILE, F_OK) == 0) {
+    EPLog("ctor entered");
+    if (access(EP_OFF_FILE, F_OK) == 0) { EPLog("disabled by kill-switch file ep_off"); return; }
+
+    // счётчик подряд неудачных запусков
+    int fails = 0;
+    FILE *f = fopen(EP_GUARD_FILE, "r");
+    if (f) { if (fscanf(f, "%d", &fails) != 1) fails = 1; fclose(f); }
+    if (fails >= 3) {
         unlink(EP_GUARD_FILE);
         close(open(EP_OFF_FILE, O_CREAT | O_WRONLY, 0644));
-        EPLog("previous launch did not finish, auto-disabled");
+        EPLog("3 failed launches in a row, auto-disabled");
         return;
     }
-    close(open(EP_GUARD_FILE, O_CREAT | O_WRONLY, 0644));
+    f = fopen(EP_GUARD_FILE, "w");
+    if (f) { fprintf(f, "%d", fails + 1); fclose(f); }
+    EPLog("ctor: init hooks (previous fails %d)", fails);
+
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 20 * NSEC_PER_SEC), dispatch_get_main_queue(), ^{
         unlink(EP_GUARD_FILE);
         EPLog("guard cleared, SpringBoard alive");
     });
-    EPLog("ctor: init hooks");
     %init;
     // запасной запуск, если хук applicationDidFinishLaunching: не сработает
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 8 * NSEC_PER_SEC), dispatch_get_main_queue(), ^{
-        if (![EPController shared].window) [[EPController shared] start];
+        [[EPController shared] start];
     });
 }
