@@ -7,10 +7,10 @@
 #include <fcntl.h>
 #include <stdio.h>
 
-#define EP_OFF_FILE   "/var/mobile/Library/Caches/ep_off"
+#define EP_OFF_FILE "/var/mobile/Library/Caches/ep_off"
 #define EP_GUARD_FILE "/var/mobile/Library/Caches/ep_loading"
 #define EPLog(fmt, ...) os_log(OS_LOG_DEFAULT, "[EdgePanel] " fmt, ##__VA_ARGS__)
-#define EP_SUITE  @"com.ilya.edgepanel"
+#define EP_SUITE @"com.ilya.edgepanel"
 #define EP_NOTIFY "com.ilya.edgepanel/prefschanged"
 
 typedef NS_ENUM(NSInteger, EPSide) { EPSideLeft = 0, EPSideRight = 1, EPSideBoth = 2 };
@@ -19,71 +19,94 @@ typedef NS_ENUM(NSInteger, EPSide) { EPSideLeft = 0, EPSideRight = 1, EPSideBoth
 @property (nonatomic, readonly) NSString *displayName;
 @property (nonatomic, readonly) NSString *bundleIdentifier;
 @end
+
 @interface SBApplicationController : NSObject
 + (instancetype)sharedInstance;
 - (SBApplication *)applicationWithBundleIdentifier:(NSString *)bundleIdentifier;
 - (NSArray *)allApplications;
 @end
+
 @interface SBWindowScene : UIWindowScene
 @end
+
 @interface SBWindowSceneManager : NSObject
 @property (nonatomic, readonly) SBWindowScene *activeDisplayWindowScene;
 @end
+
 @interface SpringBoard : UIApplication
 @property (nonatomic, readonly) SBWindowSceneManager *windowSceneManager;
 - (BOOL)launchApplicationWithIdentifier:(NSString *)identifier suspended:(BOOL)suspended;
 @end
+
 @interface UIImage (EPPrivate)
 + (UIImage *)_applicationIconImageForBundleIdentifier:(NSString *)bundleIdentifier format:(int)format scale:(CGFloat)scale;
 @end
+
 @interface LSApplicationWorkspace : NSObject
 + (instancetype)defaultWorkspace;
 - (BOOL)openApplicationWithBundleID:(NSString *)bundleID;
 @end
 
-static NSMutableDictionary *gNames;
-
+#define EP_LEVEL (UIWindowLevelNormal + 100) // ниже статус-бара и баннеров; если окно не видно, поднять значение
+static NSArray<NSDictionary *> *gApps; // кэш списка [{id,name}], без иконок
+static NSCache *gIcons;                // кэш иконок "bid@size", лимит 80 штук
+static NSCache *EPIcons(void) { static dispatch_once_t t; dispatch_once(&t, ^{ gIcons = [NSCache new]; gIcons.countLimit = 80; }); return gIcons; }
+static NSArray *EPSplit(NSString *s) {
+    NSMutableArray *a = [NSMutableArray array];
+    for (NSString *p in [s componentsSeparatedByCharactersInSet:[NSCharacterSet characterSetWithCharactersInString:@", \n;"]]) if (p.length) [a addObject:p];
+    return a;
+}
+static void EPHaptic(UIImpactFeedbackStyle st) { [[[UIImpactFeedbackGenerator alloc] initWithStyle:st] impactOccurred]; }
+static void EPStyle(UIVisualEffectView *v, CGFloat r) { // общий стиль: скругление continuous + обводка 0.5pt white 12%
+    v.clipsToBounds = YES; v.layer.cornerRadius = r; v.layer.cornerCurve = kCACornerCurveContinuous;
+    v.layer.borderWidth = 0.5; v.layer.borderColor = [UIColor colorWithWhite:1 alpha:0.12].CGColor;
+}
+static UILabel *EPCaption(NSString *t, CGFloat sz) {
+    UILabel *l = [UILabel new]; l.text = t; l.font = [UIFont systemFontOfSize:sz weight:UIFontWeightMedium]; l.textColor = UIColor.secondaryLabelColor; return l;
+}
 static NSString *EPName(NSString *bid) {
-    NSString *n = gNames[bid];
-    if (n.length) return n;
+    for (NSDictionary *d in gApps) if ([d[@"id"] isEqualToString:bid]) return d[@"name"];
     id a = [[objc_getClass("SBApplicationController") sharedInstance] applicationWithBundleIdentifier:bid];
-    n = [a respondsToSelector:@selector(displayName)] ? [a displayName] : nil;
+    NSString *n = [a respondsToSelector:@selector(displayName)] ? [a displayName] : nil;
     return n.length ? n : bid;
 }
-
 static UIImage *EPIcon(NSString *bid, CGFloat sz) {
-    UIImage *i = nil;
-    if ([UIImage respondsToSelector:@selector(_applicationIconImageForBundleIdentifier:format:scale:)])
-        i = [UIImage _applicationIconImageForBundleIdentifier:bid format:2 scale:UIScreen.mainScreen.scale];
-    if (!i) return nil;
-    return [[[UIGraphicsImageRenderer alloc] initWithSize:CGSizeMake(sz, sz)] imageWithActions:^(UIGraphicsImageRendererContext *c) { [i drawInRect:CGRectMake(0, 0, sz, sz)]; }];
+    NSString *key = [NSString stringWithFormat:@"%@@%d", bid, (int)sz];
+    UIImage *i = [EPIcons() objectForKey:key];
+    if (i) return i;
+    if (![UIImage respondsToSelector:@selector(_applicationIconImageForBundleIdentifier:format:scale:)]) return nil;
+    UIImage *raw = [UIImage _applicationIconImageForBundleIdentifier:bid format:2 scale:UIScreen.mainScreen.scale];
+    if (!raw) return nil;
+    i = [[[UIGraphicsImageRenderer alloc] initWithSize:CGSizeMake(sz, sz)] imageWithActions:^(UIGraphicsImageRendererContext *c) { [raw drawInRect:CGRectMake(0, 0, sz, sz)]; }];
+    [EPIcons() setObject:i forKey:key];
+    return i;
 }
-
-static NSArray *EPInstalled(void) {
-    NSMutableDictionary *m = [NSMutableDictionary dictionary];
-    id ctl = [objc_getClass("SBApplicationController") sharedInstance];
-    if ([ctl respondsToSelector:@selector(allApplications)]) {
-        for (id a in [ctl allApplications]) {
-            NSString *b = [a respondsToSelector:@selector(bundleIdentifier)] ? [a bundleIdentifier] : nil;
-            NSString *n = [a respondsToSelector:@selector(displayName)] ? [a displayName] : nil;
-            if (b.length) m[b] = n.length ? n : b;
-        }
-    }
-    if (!m.count) {
+// Список приложений: сбор в фоне через LaunchServices, фильтр "есть у SpringBoard" в main. Эвристика, не точный список рабочего стола.
+static void EPRefreshApps(void (^done)(void)) {
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
+        NSArray *bad = @[@"AAUI", @"AirPlay", @"AirDrop", @"Setup", @"Spotlight", @"PreBoard"];
+        NSMutableArray *out = [NSMutableArray array];
         id ws = [objc_getClass("LSApplicationWorkspace") defaultWorkspace];
         SEL sel = NSSelectorFromString(@"allInstalledApplications");
-        if ([ws respondsToSelector:sel]) {
-            NSArray *all = ((NSArray *(*)(id, SEL))objc_msgSend)(ws, sel);
-            for (id p in all) {
-                @try {
-                    NSString *b = [p valueForKey:@"applicationIdentifier"], *n = [p valueForKey:@"localizedName"];
-                    if (b.length && n.length) m[b] = n;
-                } @catch (...) {}
-            }
+        NSArray *all = [ws respondsToSelector:sel] ? ((NSArray *(*)(id, SEL))objc_msgSend)(ws, sel) : @[];
+        for (id p in all) {
+            @try {
+                NSString *b = [p valueForKey:@"applicationIdentifier"], *n = [p valueForKey:@"localizedName"];
+                NSArray *tags = [p respondsToSelector:NSSelectorFromString(@"appTags")] ? [p valueForKey:@"appTags"] : nil;
+                if (!b.length || !n.length || [tags containsObject:@"hidden"]) continue;
+                BOOL skip = NO;
+                for (NSString *k in bad) if ([b rangeOfString:k options:NSCaseInsensitiveSearch].location != NSNotFound) { skip = YES; break; }
+                if (!skip) [out addObject:@{@"id": b, @"name": n}];
+            } @catch (...) {}
         }
-    }
-    gNames = m;
-    return [m.allKeys sortedArrayUsingComparator:^NSComparisonResult(id a, id b) { return [m[a] caseInsensitiveCompare:m[b]]; }];
+        [out sortUsingComparator:^NSComparisonResult(NSDictionary *a, NSDictionary *b) { return [a[@"name"] localizedCaseInsensitiveCompare:b[@"name"]]; }];
+        dispatch_async(dispatch_get_main_queue(), ^{
+            id ctl = [objc_getClass("SBApplicationController") sharedInstance];
+            NSIndexSet *ok = [out indexesOfObjectsPassingTest:^BOOL(NSDictionary *d, NSUInteger i, BOOL *s) { return [ctl applicationWithBundleIdentifier:d[@"id"]] != nil; }];
+            gApps = [out objectsAtIndexes:ok];
+            if (done) done();
+        });
+    });
 }
 
 static UIWindowScene *EPFindScene(void) {
@@ -102,470 +125,536 @@ static UIWindowScene *EPFindScene(void) {
 @implementation EPWindow
 - (UIView *)hitTest:(CGPoint)point withEvent:(UIEvent *)event {
     UIView *hit = [super hitTest:point withEvent:event];
-    if (hit == self || hit == self.rootViewController.view) return nil;
+    if (hit == self || hit == self.rootViewController.view) return nil; // пропускаем касания мимо наших вью
     return hit;
+}
+@end
+
+@interface EPCell : UICollectionViewCell
+@property (nonatomic, strong) UIImageView *icon, *badge;
+@property (nonatomic, strong) UILabel *name;
+- (void)setBid:(NSString *)bid name:(NSString *)n side:(CGFloat)s mode:(NSInteger)m; // mode: 0 нет, 1 "–", 2 "+", 3 уже добавлено
+@end
+@implementation EPCell { CGFloat _s; }
+- (instancetype)initWithFrame:(CGRect)f {
+    self = [super initWithFrame:f];
+    _icon = [UIImageView new]; _icon.clipsToBounds = YES; _icon.layer.cornerCurve = kCACornerCurveContinuous;
+    _name = [UILabel new]; _name.font = [UIFont systemFontOfSize:11 weight:UIFontWeightRegular]; // SF Pro Text Regular 11
+    _name.textAlignment = NSTextAlignmentCenter; _name.numberOfLines = 1; _name.lineBreakMode = NSLineBreakByTruncatingTail; _name.textColor = UIColor.labelColor;
+    _badge = [UIImageView new]; _badge.layer.cornerRadius = 10; _badge.clipsToBounds = YES; _badge.contentMode = UIViewContentModeCenter; _badge.tintColor = UIColor.whiteColor;
+    for (UIView *v in @[_icon, _name, _badge]) [self.contentView addSubview:v];
+    return self;
+}
+- (void)setBid:(NSString *)bid name:(NSString *)n side:(CGFloat)s mode:(NSInteger)m {
+    _s = s;
+    UIImage *i = EPIcon(bid, s);
+    self.icon.image = i; self.icon.backgroundColor = i ? UIColor.clearColor : UIColor.systemGray4Color; self.icon.layer.cornerRadius = s * 0.225;
+    self.name.text = n;
+    self.badge.hidden = (m == 0 || m == 3);
+    UIImageSymbolConfiguration *c = [UIImageSymbolConfiguration configurationWithPointSize:11 weight:UIImageSymbolWeightBold];
+    self.badge.image = [UIImage systemImageNamed:(m == 1 ? @"minus" : @"plus") withConfiguration:c];
+    self.badge.backgroundColor = m == 1 ? UIColor.systemRedColor : UIColor.systemBlueColor; // белые символы без обводки
+    self.contentView.alpha = m == 3 ? 0.4 : 1; // уже добавленные полупрозрачные
+    [self setNeedsLayout];
+}
+- (void)layoutSubviews {
+    [super layoutSubviews];
+    CGFloat w = self.contentView.bounds.size.width;
+    _icon.frame = CGRectMake((w - _s) / 2, 0, _s, _s);
+    _name.frame = CGRectMake(0, _s + 4, w, 14);
+    _badge.frame = CGRectMake(CGRectGetMinX(_icon.frame) - 6, -6, 20, 20);
 }
 @end
 
 @interface EPRootViewController : UIViewController
 @end
 
-@interface EPSheet : UIVisualEffectView
-@property (nonatomic, strong) UILabel *titleL;
-@property (nonatomic, strong) UIButton *doneB, *addB, *editB;
-@property (nonatomic, strong) UISegmentedControl *seg;
-@property (nonatomic, strong) UISlider *slider;
-@property (nonatomic, strong) UITableView *table;
-@property (nonatomic, assign) BOOL picking;
-@end
-
-@implementation EPSheet
-- (instancetype)init {
-    self = [super initWithEffect:[UIBlurEffect effectWithStyle:UIBlurEffectStyleSystemThickMaterial]];
-    if (!self) return nil;
-    self.layer.cornerRadius = 20;
-    self.clipsToBounds = YES;
-    _titleL = [UILabel new];
-    _titleL.font = [UIFont boldSystemFontOfSize:17];
-    _titleL.textAlignment = NSTextAlignmentCenter;
-    _doneB = [UIButton buttonWithType:UIButtonTypeSystem];
-    _addB = [UIButton buttonWithType:UIButtonTypeSystem];
-    [_addB setTitle:@"+" forState:UIControlStateNormal];
-    _addB.titleLabel.font = [UIFont systemFontOfSize:30];
-    _editB = [UIButton buttonWithType:UIButtonTypeSystem];
-    [_editB setTitle:@"Изм." forState:UIControlStateNormal];
-    _seg = [[UISegmentedControl alloc] initWithItems:@[@"Слева", @"Справа", @"Обе"]];
-    _slider = [UISlider new];
-    _slider.minimumValue = 0.1;
-    _slider.maximumValue = 0.9;
-    _slider.minimumValueImage = [UIImage systemImageNamed:@"arrow.up"];
-    _slider.maximumValueImage = [UIImage systemImageNamed:@"arrow.down"];
-    _table = [[UITableView alloc] initWithFrame:CGRectZero style:UITableViewStylePlain];
-    _table.backgroundColor = UIColor.clearColor;
-    for (UIView *v in @[_titleL, _doneB, _addB, _editB, _seg, _slider, _table]) [self.contentView addSubview:v];
-    return self;
-}
-- (void)layoutSubviews {
-    [super layoutSubviews];
-    CGFloat w = self.bounds.size.width, h = self.bounds.size.height, t = 52;
-    _titleL.frame = CGRectMake(80, 8, w - 160, 40);
-    _doneB.frame = CGRectMake(8, 8, 76, 40);
-    _addB.frame = CGRectMake(w - 48, 8, 40, 40);
-    _editB.frame = CGRectMake(w - 104, 8, 56, 40);
-    if (!_picking) {
-        _seg.frame = CGRectMake(12, t, w - 24, 32);
-        _slider.frame = CGRectMake(16, t + 40, w - 32, 30);
-        t += 78;
-    }
-    _table.frame = CGRectMake(0, t, w, h - t);
-}
-@end
-
-@interface EPController : NSObject <UITableViewDataSource, UITableViewDelegate>
+@interface EPController : NSObject <UICollectionViewDataSource, UICollectionViewDelegate, UITextFieldDelegate>
 @property (nonatomic, strong) EPWindow *window;
-@property (nonatomic, strong) UIView *dimView;
-@property (nonatomic, strong) UIVisualEffectView *panel;
-@property (nonatomic, strong) EPSheet *sheet;
-@property (nonatomic, strong) NSMutableArray<UIView *> *zones;
-@property (nonatomic, assign) NSInteger openSide;
+@property (nonatomic, strong) UIView *dim, *capShadow, *divider;
+@property (nonatomic, strong) UIVisualEffectView *capsule, *panel, *card;
+@property (nonatomic, strong) UICollectionView *pinned, *grid;
+@property (nonatomic, strong) UITextField *search;
+@property (nonatomic, strong) UILabel *recCap, *cardRecCap, *cardOtherCap;
+@property (nonatomic, strong) UIButton *editB, *gridB;
+@property (nonatomic, strong) NSMutableArray<UIButton *> *recBtns, *cardRecBtns;
 @property (nonatomic, assign) EPSide side;
-@property (nonatomic, assign) CGFloat zoneHeight, zoneWidth, verticalPos, panelWidth, iconSize;
-@property (nonatomic, assign) BOOL haptics, picking, moving;
-@property (nonatomic, copy) NSArray<NSString *> *apps, *installed;
-@property (nonatomic, assign) int notifyToken, lockToken;
-@property (nonatomic, assign) NSInteger attempts;
+@property (nonatomic, assign) CGFloat verticalPos; // 0...1 внутри Safe Area
+@property (nonatomic, assign) NSInteger theme, attempts;
+@property (nonatomic, assign) BOOL enabled, opened, editing, cardOn, dragging, reordering, asleep, landscape, rotating;
+@property (nonatomic, copy) NSArray<NSString *> *apps, *recent;
+@property (nonatomic, copy) NSArray<NSDictionary *> *items;
+@property (nonatomic, assign) int tokLock, tokBlank;
 + (instancetype)shared;
 - (void)start;
 - (void)layout;
+- (void)rotateToSize:(CGSize)size coordinator:(id<UIViewControllerTransitionCoordinator>)co;
 @end
 
 @implementation EPRootViewController
-- (void)loadView {
-    UIView *v = [UIView new];
-    v.backgroundColor = UIColor.clearColor;
-    self.view = v;
-}
-- (void)viewDidLayoutSubviews {
-    [super viewDidLayoutSubviews];
-    [[EPController shared] layout];
+- (void)loadView { UIView *v = [UIView new]; v.backgroundColor = UIColor.clearColor; self.view = v; }
+- (void)viewDidLayoutSubviews { [super viewDidLayoutSubviews]; [[EPController shared] layout]; }
+// поворот: без анимаций, портретные координаты выставляются пока панель скрыта
+- (void)viewWillTransitionToSize:(CGSize)size withTransitionCoordinator:(id<UIViewControllerTransitionCoordinator>)c {
+    [super viewWillTransitionToSize:size withTransitionCoordinator:c];
+    [[EPController shared] rotateToSize:size coordinator:c];
 }
 @end
 
 @implementation EPController
-
-+ (instancetype)shared {
-    static EPController *c; static dispatch_once_t t;
-    dispatch_once(&t, ^{ c = [EPController new]; c.openSide = -1; c.zones = [NSMutableArray array]; });
-    return c;
-}
++ (instancetype)shared { static EPController *c; static dispatch_once_t t; dispatch_once(&t, ^{ c = [EPController new]; }); return c; }
+- (UIView *)root { return self.window.rootViewController.view; }
 
 - (void)loadPrefs {
-    NSUserDefaults *d = [[NSUserDefaults alloc] initWithSuiteName:EP_SUITE];
+    NSUserDefaults *d = [[NSUserDefaults alloc] initWithSuiteName:EP_SUITE]; // домен com.ilya.edgepanel (= /var/jb/var/mobile/Library/Preferences/com.ilya.edgepanel.plist)
     id v;
-    v = [d objectForKey:@"side"];        self.side        = v ? (EPSide)[v integerValue] : EPSideRight;
-    v = [d objectForKey:@"zoneHeight"];  self.zoneHeight  = v ? [v doubleValue] : 220;
-    v = [d objectForKey:@"zoneWidth"];   self.zoneWidth   = v ? [v doubleValue] : 24;
-    v = [d objectForKey:@"verticalPos"]; self.verticalPos = v ? [v doubleValue] : 0.45;
-    v = [d objectForKey:@"panelWidth"];  self.panelWidth  = v ? [v doubleValue] : 64;
-    v = [d objectForKey:@"iconSize"];    self.iconSize    = v ? [v doubleValue] : 44;
-    v = [d objectForKey:@"haptics"];     self.haptics     = v ? [v boolValue] : YES;
-    NSString *s = [d stringForKey:@"apps"] ?: @"com.apple.mobilesafari,com.apple.camera,com.apple.mobilenotes,com.apple.calculator,com.apple.MobileSMS";
-    NSCharacterSet *seps = [NSCharacterSet characterSetWithCharactersInString:@", \n;"];
-    NSMutableArray *list = [NSMutableArray array];
-    for (NSString *p in [s componentsSeparatedByCharactersInSet:seps]) if (p.length) [list addObject:p];
-    self.apps = list;
+    v = [d objectForKey:@"enabled"]; self.enabled = v ? [v boolValue] : YES;
+    self.theme = [[d objectForKey:@"theme"] integerValue];
+    v = [d objectForKey:@"side"]; self.side = (v && [v integerValue] == EPSideLeft) ? EPSideLeft : EPSideRight;
+    v = [d objectForKey:@"verticalPos"]; self.verticalPos = v ? MIN(1, MAX(0, [v doubleValue])) : 0.5;
+    self.apps = EPSplit([d stringForKey:@"apps"] ?: @"com.apple.mobilesafari,com.apple.camera,com.apple.mobilenotes,com.apple.calculator,com.apple.MobileSMS");
+    self.recent = EPSplit([d stringForKey:@"recent"] ?: @"");
 }
-
 - (void)save {
     NSUserDefaults *d = [[NSUserDefaults alloc] initWithSuiteName:EP_SUITE];
     [d setObject:[self.apps componentsJoinedByString:@","] forKey:@"apps"];
+    [d setObject:[self.recent componentsJoinedByString:@","] forKey:@"recent"];
     [d setInteger:self.side forKey:@"side"];
     [d setDouble:self.verticalPos forKey:@"verticalPos"];
+}
+- (void)applyTheme { // 0 системная, 1 светлая, 2 тёмная
+    self.window.overrideUserInterfaceStyle = self.theme == 1 ? UIUserInterfaceStyleLight : self.theme == 2 ? UIUserInterfaceStyleDark : UIUserInterfaceStyleUnspecified;
 }
 
 - (void)start {
     if (self.window) return;
     [self loadPrefs];
     UIWindowScene *scene = EPFindScene();
-    if (!scene) {
-        if (++self.attempts < 40) dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 1 * NSEC_PER_SEC), dispatch_get_main_queue(), ^{ [self start]; });
-        return;
-    }
+    if (!scene) { if (++self.attempts < 40) dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 1 * NSEC_PER_SEC), dispatch_get_main_queue(), ^{ [self start]; }); return; }
     self.window = [[EPWindow alloc] initWithWindowScene:scene];
-    self.window.windowLevel = 20000;
+    self.window.windowLevel = EP_LEVEL;
     self.window.backgroundColor = UIColor.clearColor;
     self.window.rootViewController = [EPRootViewController new];
-    __weak EPController *w = self;
-    int tok;
-    notify_register_dispatch(EP_NOTIFY, &tok, dispatch_get_main_queue(), ^(int t) { [w reload]; });
-    self.notifyToken = tok;
-    notify_register_dispatch("com.apple.springboard.lockstate", &tok, dispatch_get_main_queue(), ^(int t) { [w lockChanged]; });
-    self.lockToken = tok;
+    [self observe];
     self.window.hidden = NO;
-    [self rebuild];
-    EPLog("started");
+    [self build];
+    [self applyState];
 }
 
-- (void)lockChanged {
-    uint64_t state = 0;
-    notify_get_state(self.lockToken, &state);
-    self.window.hidden = (state != 0);
-    if (state != 0) { [self closeAnimated:NO]; self.sheet.hidden = YES; }
+// Только события Darwin, никаких таймеров
+- (void)observe {
+    __weak EPController *w = self; int t;
+    notify_register_dispatch(EP_NOTIFY, &t, dispatch_get_main_queue(), ^(int x) { [w reload]; });
+    notify_register_dispatch("com.apple.springboard.lockstate", &t, dispatch_get_main_queue(), ^(int x) { [w sleepCheck]; }); self.tokLock = t;
+    notify_register_dispatch("com.apple.springboard.hasBlankedScreen", &t, dispatch_get_main_queue(), ^(int x) { [w sleepCheck]; }); self.tokBlank = t;
+    void (^changed)(int) = ^(int x) { [w appsChanged]; };
+    notify_register_dispatch("com.apple.mobile.application_installed", &t, dispatch_get_main_queue(), changed);
+    notify_register_dispatch("com.apple.mobile.application_uninstalled", &t, dispatch_get_main_queue(), changed);
+}
+- (void)sleepCheck { // экран погас или устройство заблокировано: UI полностью спит
+    uint64_t l = 0, b = 0;
+    notify_get_state(self.tokLock, &l); notify_get_state(self.tokBlank, &b);
+    self.asleep = (l != 0 || b != 0);
+    [self applyState];
+}
+- (void)applyState {
+    BOOL vis = self.enabled && !self.asleep;
+    self.window.hidden = !vis;
+    if (!vis) [self collapseNow];
+}
+- (void)appsChanged { // установка/удаление приложения: обновляем кэш
+    [EPIcons() removeAllObjects];
+    EPRefreshApps(^{ if (self.cardOn) { [self refreshItems]; [self.grid reloadData]; } });
+}
+- (void)reload { // изменение настроек из Preferences, без респринга
+    [self loadPrefs]; [self applyTheme]; [self applyState]; [self collapseNow];
+    [self refreshPanel];
+    [UIView animateWithDuration:0.3 animations:^{ [self layout]; }];
 }
 
-- (void)reload {
-    [self loadPrefs];
-    [self closeAnimated:NO];
-    [self rebuild];
+- (void)build {
+    UIView *root = [self root];
+    self.dim = [[UIView alloc] initWithFrame:root.bounds];
+    self.dim.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
+    self.dim.backgroundColor = [UIColor colorWithWhite:0 alpha:0.12]; self.dim.alpha = 0; self.dim.hidden = YES;
+    [self.dim addGestureRecognizer:[[UITapGestureRecognizer alloc] initWithTarget:self action:@selector(dimTapped)]];
+    [root addSubview:self.dim];
+    // тень капсулы (0, 3, 12) рисуем отдельным вью, т.к. у blur-вью clipsToBounds
+    self.capShadow = [UIView new];
+    self.capShadow.userInteractionEnabled = NO;
+    self.capShadow.layer.shadowColor = UIColor.blackColor.CGColor; self.capShadow.layer.shadowOpacity = 0.2;
+    self.capShadow.layer.shadowOffset = CGSizeMake(0, 3); self.capShadow.layer.shadowRadius = 12;
+    [root addSubview:self.capShadow];
+    self.capsule = [[UIVisualEffectView alloc] initWithEffect:[UIBlurEffect effectWithStyle:UIBlurEffectStyleSystemThinMaterial]];
+    EPStyle(self.capsule, 22);
+    UIView *grip = [[UIView alloc] initWithFrame:CGRectMake(20, 40, 4, 32)];
+    grip.backgroundColor = [UIColor.labelColor colorWithAlphaComponent:0.35]; grip.layer.cornerRadius = 2;
+    [self.capsule.contentView addSubview:grip];
+    UILongPressGestureRecognizer *lp = [[UILongPressGestureRecognizer alloc] initWithTarget:self action:@selector(capDrag:)];
+    lp.minimumPressDuration = 0.35; // перемещение только после удержания
+    UITapGestureRecognizer *tp = [[UITapGestureRecognizer alloc] initWithTarget:self action:@selector(capTap)];
+    [tp requireGestureRecognizerToFail:lp];
+    for (UIGestureRecognizer *g in @[lp, tp, [[UIPanGestureRecognizer alloc] initWithTarget:self action:@selector(capPan:)]]) [self.capsule addGestureRecognizer:g];
+    [root addSubview:self.capsule];
+    [self applyTheme]; [self layout];
 }
 
-- (void)rebuild {
-    UIView *root = self.window.rootViewController.view;
-    for (UIView *v in [root.subviews copy]) if (v != self.sheet) [v removeFromSuperview];
-    [self.zones removeAllObjects];
-    self.dimView = [[UIView alloc] initWithFrame:root.bounds];
-    self.dimView.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
-    self.dimView.backgroundColor = [UIColor colorWithWhite:0 alpha:0.18];
-    self.dimView.alpha = 0;
-    self.dimView.hidden = YES;
-    [self.dimView addGestureRecognizer:[[UITapGestureRecognizer alloc] initWithTarget:self action:@selector(dimTapped)]];
-    [root addSubview:self.dimView];
-    NSArray *sides = self.side == EPSideBoth ? @[@(EPSideLeft), @(EPSideRight)] : @[@(self.side)];
-    for (NSNumber *n in sides) {
-        UIView *z = [UIView new];
-        z.tag = n.integerValue;
-        z.backgroundColor = [UIColor colorWithWhite:0 alpha:0.01];
-        UIPanGestureRecognizer *pan = [[UIPanGestureRecognizer alloc] initWithTarget:self action:@selector(zonePan:)];
-        UITapGestureRecognizer *tap = [[UITapGestureRecognizer alloc] initWithTarget:self action:@selector(zoneTap:)];
-        UILongPressGestureRecognizer *lp = [[UILongPressGestureRecognizer alloc] initWithTarget:self action:@selector(zoneMove:)];
-        lp.minimumPressDuration = 0.45;
-        [tap requireGestureRecognizerToFail:lp];
-        [z addGestureRecognizer:pan];
-        [z addGestureRecognizer:tap];
-        [z addGestureRecognizer:lp];
-        UIView *handle = [UIView new];
-        handle.tag = 999;
-        handle.userInteractionEnabled = NO;
-        handle.backgroundColor = [UIColor colorWithWhite:1 alpha:0.45];
-        handle.layer.cornerRadius = 2;
-        [z addSubview:handle];
-        [root addSubview:z];
-        [self.zones addObject:z];
-    }
-    self.panel = [[UIVisualEffectView alloc] initWithEffect:[UIBlurEffect effectWithStyle:UIBlurEffectStyleSystemMaterial]];
-    self.panel.clipsToBounds = YES;
-    self.panel.layer.cornerRadius = 22;
-    self.panel.hidden = YES;
-    [self.panel addGestureRecognizer:[[UIPanGestureRecognizer alloc] initWithTarget:self action:@selector(panelPan:)]];
-    [root addSubview:self.panel];
-    for (NSUInteger i = 0; i < self.apps.count; i++) {
-        NSString *bid = self.apps[i];
-        UIButton *b = [UIButton buttonWithType:UIButtonTypeCustom];
-        b.tag = i;
-        b.layer.cornerRadius = self.iconSize * 0.225;
-        b.clipsToBounds = YES;
-        UIImage *icon = EPIcon(bid, self.iconSize);
-        if (icon) {
-            [b setImage:icon forState:UIControlStateNormal];
-            b.imageView.contentMode = UIViewContentModeScaleAspectFit;
-            b.contentHorizontalAlignment = UIControlContentHorizontalAlignmentFill;
-            b.contentVerticalAlignment = UIControlContentVerticalAlignmentFill;
-        } else {
-            [b setTitle:[[EPName(bid) substringToIndex:1] uppercaseString] forState:UIControlStateNormal];
-            b.backgroundColor = [UIColor systemGray3Color];
-            b.titleLabel.font = [UIFont boldSystemFontOfSize:self.iconSize * 0.45];
-        }
-        [b addTarget:self action:@selector(appTapped:) forControlEvents:UIControlEventTouchUpInside];
-        [self.panel.contentView addSubview:b];
-    }
-    UIButton *g = [UIButton buttonWithType:UIButtonTypeSystem];
-    g.tag = self.apps.count;
-    [g setImage:[UIImage systemImageNamed:@"gearshape.fill"] forState:UIControlStateNormal];
-    g.tintColor = UIColor.secondaryLabelColor;
-    [g addTarget:self action:@selector(openSheet) forControlEvents:UIControlEventTouchUpInside];
-    [self.panel.contentView addSubview:g];
-    if (self.sheet) [root bringSubviewToFront:self.sheet];
-    [self layout];
+// ---- геометрия (iPhone 11: 414x896, safe top 48 / bottom 34) ----
+- (CGRect)capsuleFrame {
+    CGSize b = [self root].bounds.size; UIEdgeInsets s = self.window.safeAreaInsets;
+    CGFloat top = s.top + 8, usable = (b.height - s.bottom - 8) - top - 112;
+    CGFloat y = top + MIN(1, MAX(0, self.verticalPos)) * usable; // 0.5 = строго по центру Safe Area
+    CGFloat x = self.side == EPSideLeft ? s.left + 12 : b.width - s.right - 12 - 44;
+    return CGRectMake(x, y, 44, 112);
 }
-
-- (CGRect)panelFrameForSide:(EPSide)side {
-    CGRect bounds = self.window.rootViewController.view.bounds;
-    CGFloat step = self.iconSize + 12;
-    CGFloat h = MIN((self.apps.count + 1) * step + 12, bounds.size.height - 120);
-    CGFloat y = MAX(60, MIN(bounds.size.height * self.verticalPos - h / 2, bounds.size.height - h - 40));
-    CGFloat x = side == EPSideLeft ? 8 : bounds.size.width - self.panelWidth - 8;
-    return CGRectMake(x, y, self.panelWidth, h);
+- (void)layoutCapsule {
+    if (self.dragging) return;
+    CGRect f = [self capsuleFrame]; CGPoint c = CGPointMake(CGRectGetMidX(f), CGRectGetMidY(f));
+    for (UIView *v in @[self.capShadow, self.capsule]) { v.bounds = CGRectMake(0, 0, 44, 112); v.center = c; }
+    self.capShadow.layer.shadowPath = [UIBezierPath bezierPathWithRoundedRect:self.capShadow.bounds cornerRadius:22].CGPath;
 }
-
+- (CGFloat)panelHeight {
+    CGSize b = [self root].bounds.size; UIEdgeInsets s = self.window.safeAreaInsets;
+    CGFloat avail = b.height - s.top - s.bottom - 24;
+    NSInteger n = MIN(2, (NSInteger)self.recent.count);
+    CGFloat head = n ? 12 + 16 + n * 58 + 9 : 4;
+    return MIN(avail, head + MAX(1, self.apps.count) * 80 + 52);
+}
+- (CGRect)panelFrame {
+    CGSize b = [self root].bounds.size; UIEdgeInsets s = self.window.safeAreaInsets;
+    CGFloat w = 86, h = [self panelHeight], cy = CGRectGetMidY([self capsuleFrame]);
+    CGFloat y = MAX(s.top + 12, MIN(cy - h / 2, b.height - s.bottom - 12 - h));
+    CGFloat x = self.side == EPSideLeft ? s.left + 12 : b.width - s.right - 12 - w;
+    return CGRectMake(x, y, w, h);
+}
+- (CGRect)cardFrame { // рядом с панелью, не перекрывая её, отступ 16 pt от края экрана
+    CGSize b = [self root].bounds.size; UIEdgeInsets s = self.window.safeAreaInsets; CGRect p = [self panelFrame];
+    CGFloat avail = b.height - s.top - s.bottom - 24, h = MIN(avail, 560);
+    CGFloat x = self.side == EPSideLeft ? CGRectGetMaxX(p) + 8 : 16;
+    CGFloat w = self.side == EPSideLeft ? b.width - 16 - x : CGRectGetMinX(p) - 8 - 16;
+    CGFloat y = MAX(s.top + 12, MIN(CGRectGetMidY(p) - h / 2, b.height - s.bottom - 12 - h));
+    return CGRectMake(x, y, w, h);
+}
 - (void)layout {
-    UIView *root = self.window.rootViewController.view;
-    if (!root || !self.panel) return;
-    CGRect b = root.bounds;
-    self.dimView.frame = b;
-    if (self.sheet) self.sheet.frame = CGRectMake(14, 70, b.size.width - 28, b.size.height - 140);
-    for (UIView *z in self.zones) {
-        CGFloat h = MIN(self.zoneHeight, b.size.height - 80);
-        CGFloat y = MAX(40, MIN(b.size.height * self.verticalPos - h / 2, b.size.height - h - 40));
-        z.frame = CGRectMake(z.tag == EPSideLeft ? 0 : b.size.width - self.zoneWidth, y, self.zoneWidth, h);
-        UIView *hd = [z viewWithTag:999];
-        CGFloat hh = MIN(70, h);
-        hd.frame = CGRectMake(z.tag == EPSideLeft ? 2 : self.zoneWidth - 6, (h - hh) / 2, 4, hh);
-    }
-    EPSide s = self.openSide >= 0 ? (EPSide)self.openSide : (self.side == EPSideBoth ? EPSideRight : self.side);
-    self.panel.transform = CGAffineTransformIdentity;
-    self.panel.frame = [self panelFrameForSide:s];
-    CGFloat step = self.iconSize + 12;
-    for (UIView *v in self.panel.contentView.subviews)
-        v.frame = CGRectMake((self.panelWidth - self.iconSize) / 2, 12 + v.tag * step, self.iconSize, self.iconSize);
-    if (self.openSide < 0) self.panel.transform = [self closedTransformForSide:s];
+    UIView *root = [self root]; if (!root || !self.capsule) return;
+    CGSize b = root.bounds.size;
+    if (b.width > b.height) { if (!self.landscape) [self enterLandscape]; return; } // запасной детектор альбомной
+    if (self.landscape && !self.rotating) { self.landscape = NO; root.hidden = NO; [UIView animateWithDuration:0.2 animations:^{ root.alpha = 1; }]; }
+    [self layoutCapsule];
+    if (self.opened) { self.panel.frame = [self panelFrame]; [self layoutPanelContents]; }
+    if (self.cardOn) [self layoutCard];
 }
 
-- (CGAffineTransform)closedTransformForSide:(EPSide)side {
-    CGFloat d = self.panelWidth + 20;
-    return CGAffineTransformMakeTranslation(side == EPSideLeft ? -d : d, 0);
+// ---- поворот ----
+- (void)enterLandscape { // в альбомной сразу полностью скрываем всё
+    self.landscape = YES;
+    [UIView performWithoutAnimation:^{
+        [CATransaction begin]; [CATransaction setDisableActions:YES];
+        [self collapseNow]; UIView *r = [self root]; r.alpha = 0; r.hidden = YES;
+        [CATransaction commit];
+    }];
+}
+- (void)rotateToSize:(CGSize)size coordinator:(id<UIViewControllerTransitionCoordinator>)co {
+    UIView *root = [self root];
+    if (size.width > size.height) { [self enterLandscape]; return; }
+    self.rotating = YES;
+    [UIView performWithoutAnimation:^{
+        [CATransaction begin]; [CATransaction setDisableActions:YES];
+        [self collapseNow]; root.alpha = 0; // скрыто на время поворота
+        [CATransaction commit];
+    }];
+    [co animateAlongsideTransition:nil completion:^(id<UIViewControllerTransitionCoordinatorContext> c) {
+        self.rotating = NO; self.landscape = NO;
+        [UIView performWithoutAnimation:^{ root.hidden = NO; [self layout]; }]; // портретные координаты без анимации
+        [UIView animateWithDuration:0.2 animations:^{ root.alpha = 1; }];       // плавно проявляем только alpha
+    }];
 }
 
-- (void)zonePan:(UIPanGestureRecognizer *)g {
-    if (g.state != UIGestureRecognizerStateChanged || self.moving) return;
-    EPSide side = (EPSide)g.view.tag;
-    CGPoint t = [g translationInView:g.view];
-    CGFloat inward = side == EPSideLeft ? t.x : -t.x;
-    if (inward > 16 && self.openSide < 0) {
-        g.enabled = NO; g.enabled = YES;
-        [self openSide:side];
-    }
-}
-
-- (void)zoneTap:(UITapGestureRecognizer *)g {
-    if (self.openSide < 0 && !self.moving) [self openSide:(EPSide)g.view.tag];
-}
-
-- (void)zoneMove:(UILongPressGestureRecognizer *)g {
-    UIView *root = self.window.rootViewController.view;
-    if (g.state == UIGestureRecognizerStateBegan) {
-        self.moving = YES;
-        if (self.haptics) [[[UIImpactFeedbackGenerator alloc] initWithStyle:UIImpactFeedbackStyleMedium] impactOccurred];
-    } else if (g.state == UIGestureRecognizerStateChanged) {
-        self.verticalPos = MIN(0.9, MAX(0.1, [g locationInView:root].y / root.bounds.size.height));
-        [self layout];
-    } else if (g.state == UIGestureRecognizerStateEnded || g.state == UIGestureRecognizerStateCancelled || g.state == UIGestureRecognizerStateFailed) {
-        self.moving = NO;
-        [self save];
-    }
-}
-
-- (void)panelPan:(UIPanGestureRecognizer *)g {
-    if (g.state != UIGestureRecognizerStateChanged || self.openSide < 0) return;
+// ---- капсула: жесты ----
+- (void)capTap { [self openPanel]; }
+- (void)capPan:(UIPanGestureRecognizer *)g {
+    if (g.state != UIGestureRecognizerStateChanged || self.dragging) return;
     CGFloat tx = [g translationInView:g.view].x;
-    if ((self.openSide == EPSideLeft ? -tx : tx) > 30) {
-        g.enabled = NO; g.enabled = YES;
-        [self closeAnimated:YES];
+    if ((self.side == EPSideLeft ? tx : -tx) > 16) { g.enabled = NO; g.enabled = YES; [self openPanel]; }
+}
+- (void)capDrag:(UILongPressGestureRecognizer *)g {
+    UIView *root = [self root]; CGPoint p = [g locationInView:root];
+    CGSize b = root.bounds.size; UIEdgeInsets s = self.window.safeAreaInsets;
+    if (g.state == UIGestureRecognizerStateBegan) {
+        self.dragging = YES; EPHaptic(UIImpactFeedbackStyleMedium);
+        [UIView animateWithDuration:0.2 delay:0 usingSpringWithDamping:0.7 initialSpringVelocity:0 options:0 animations:^{
+            self.capsule.transform = self.capShadow.transform = CGAffineTransformMakeScale(1.12, 1.12);
+        } completion:nil];
+    } else if (g.state == UIGestureRecognizerStateChanged) { // свободно за пальцем, в пределах Safe Area
+        CGFloat cx = MIN(b.width - s.right - 22, MAX(s.left + 22, p.x)), cy = MIN(b.height - s.bottom - 8 - 56, MAX(s.top + 8 + 56, p.y));
+        self.capsule.center = self.capShadow.center = CGPointMake(cx, cy);
+    } else { // отпускание: прилипаем к ближайшему краю и сохраняем
+        CGPoint c = self.capsule.center;
+        self.side = c.x < b.width / 2 ? EPSideLeft : EPSideRight;
+        CGFloat top = s.top + 8, usable = (b.height - s.bottom - 8) - top - 112;
+        self.verticalPos = MIN(1, MAX(0, (c.y - 56 - top) / usable));
+        self.dragging = NO; [self save];
+        [UIView animateWithDuration:0.3 delay:0 usingSpringWithDamping:0.8 initialSpringVelocity:0.3 options:0 animations:^{
+            self.capsule.transform = self.capShadow.transform = CGAffineTransformIdentity; [self layoutCapsule];
+        } completion:nil];
     }
 }
 
-- (void)dimTapped { [self closeAnimated:YES]; }
+// ---- панель ----
+- (void)buildPanel {
+    if (self.panel) return;
+    self.panel = [[UIVisualEffectView alloc] initWithEffect:[UIBlurEffect effectWithStyle:UIBlurEffectStyleSystemMaterial]];
+    EPStyle(self.panel, 24); self.panel.hidden = YES;
+    self.recBtns = [NSMutableArray array];
+    self.recCap = EPCaption(@"Недавние", 10); self.recCap.textAlignment = NSTextAlignmentCenter;
+    self.divider = [UIView new]; self.divider.backgroundColor = [UIColor colorWithWhite:1 alpha:0.18];
+    UICollectionViewFlowLayout *pl = [UICollectionViewFlowLayout new];
+    pl.itemSize = CGSizeMake(70, 74); pl.minimumLineSpacing = 6; pl.sectionInset = UIEdgeInsetsMake(4, 8, 4, 8);
+    self.pinned = [[UICollectionView alloc] initWithFrame:CGRectZero collectionViewLayout:pl];
+    self.pinned.backgroundColor = UIColor.clearColor; self.pinned.showsVerticalScrollIndicator = NO;
+    self.pinned.dataSource = self; self.pinned.delegate = self;
+    [self.pinned registerClass:EPCell.class forCellWithReuseIdentifier:@"c"];
+    UILongPressGestureRecognizer *lp = [[UILongPressGestureRecognizer alloc] initWithTarget:self action:@selector(reorder:)];
+    lp.minimumPressDuration = 0.25;
+    [self.pinned addGestureRecognizer:lp];
+    self.editB = [UIButton buttonWithType:UIButtonTypeSystem]; self.editB.clipsToBounds = YES;
+    [self.editB addTarget:self action:@selector(toggleEdit) forControlEvents:UIControlEventTouchUpInside];
+    self.gridB = [UIButton buttonWithType:UIButtonTypeSystem];
+    [self.gridB setImage:[UIImage systemImageNamed:@"square.grid.2x2" withConfiguration:[UIImageSymbolConfiguration configurationWithPointSize:15 weight:UIImageSymbolWeightSemibold]] forState:UIControlStateNormal];
+    [self.gridB addTarget:self action:@selector(toggleCard) forControlEvents:UIControlEventTouchUpInside];
+    for (UIView *v in @[self.recCap, self.divider, self.pinned, self.editB, self.gridB]) [self.panel.contentView addSubview:v];
+    [[self root] addSubview:self.panel];
+}
+- (UIButton *)iconButton:(NSString *)bid size:(CGFloat)s {
+    UIButton *b = [UIButton buttonWithType:UIButtonTypeCustom];
+    UIImage *i = EPIcon(bid, s);
+    [b setImage:i forState:UIControlStateNormal];
+    b.backgroundColor = i ? UIColor.clearColor : UIColor.systemGray4Color;
+    b.layer.cornerRadius = s * 0.225; b.layer.cornerCurve = kCACornerCurveContinuous; b.clipsToBounds = YES;
+    b.accessibilityIdentifier = bid;
+    [b addTarget:self action:@selector(iconTapped:) forControlEvents:UIControlEventTouchUpInside];
+    return b;
+}
+- (void)iconTapped:(UIButton *)b { [self launch:b.accessibilityIdentifier]; }
+- (void)refreshPanel {
+    if (!self.panel) return;
+    for (UIButton *b in self.recBtns) [b removeFromSuperview];
+    [self.recBtns removeAllObjects];
+    for (NSInteger i = 0; i < MIN(2, (NSInteger)self.recent.count); i++) {
+        UIButton *b = [self iconButton:self.recent[i] size:52];
+        [self.panel.contentView addSubview:b]; [self.recBtns addObject:b];
+    }
+    [self.pinned reloadData];
+    [self refreshButtons];
+}
+- (void)refreshButtons {
+    UIImageSymbolConfiguration *c = [UIImageSymbolConfiguration configurationWithPointSize:14 weight:UIImageSymbolWeightBold];
+    [self.editB setImage:[UIImage systemImageNamed:self.editing ? @"checkmark" : @"pencil" withConfiguration:c] forState:UIControlStateNormal];
+    self.editB.tintColor = self.editing ? UIColor.whiteColor : UIColor.secondaryLabelColor;
+    self.editB.backgroundColor = self.editing ? UIColor.systemBlueColor : UIColor.clearColor; // ✓ 24 pt systemBlue
+    self.gridB.hidden = self.editing;
+    self.gridB.tintColor = self.cardOn ? UIColor.systemBlueColor : UIColor.secondaryLabelColor;
+    for (UIButton *b in self.recBtns) b.userInteractionEnabled = !self.editing;
+    [self layoutPanelContents];
+}
+- (void)layoutPanelContents {
+    if (!self.panel) return;
+    CGFloat w = 86, y = 12; CGSize sz = [self panelFrame].size; NSInteger n = self.recBtns.count;
+    if (n) {
+        self.recCap.frame = CGRectMake(0, y, w, 14); y += 16;
+        for (UIButton *b in self.recBtns) { b.frame = CGRectMake(17, y, 52, 52); y += 58; }
+        self.divider.frame = CGRectMake(14, y + 2, w - 28, 0.5); y += 9;
+    } else y = 4;
+    self.recCap.hidden = self.divider.hidden = !n;
+    CGFloat bar = 52, cy = sz.height - bar / 2, s = self.editing ? 24 : 32;
+    self.pinned.frame = CGRectMake(0, y, w, MAX(0, sz.height - y - bar));
+    self.editB.bounds = CGRectMake(0, 0, s, s); self.editB.layer.cornerRadius = s / 2;
+    self.editB.center = CGPointMake(self.editing ? w / 2 : 60, cy);
+    self.gridB.bounds = CGRectMake(0, 0, 32, 32); self.gridB.center = CGPointMake(26, cy);
+}
+- (void)resizePanel { [UIView animateWithDuration:0.25 animations:^{ self.panel.frame = [self panelFrame]; [self layoutPanelContents]; }]; }
 
-- (void)appTapped:(UIButton *)b {
-    if ((NSUInteger)b.tag >= self.apps.count) return;
-    NSString *bid = self.apps[b.tag];
-    [self closeAnimated:YES];
+// ---- открытие/закрытие: морфинг из капсулы как у HUD громкости ----
+- (void)openPanel {
+    if (self.opened || !self.enabled) return;
+    self.opened = YES;
+    [self buildPanel]; [self refreshPanel];
+    CGRect pf = [self panelFrame];
+    self.panel.hidden = NO; self.dim.hidden = NO;
+    self.panel.frame = [self capsuleFrame]; self.panel.layer.cornerRadius = 22; // старт из капсулы
+    [self layoutPanelContents];
+    for (UIView *v in self.panel.contentView.subviews) v.alpha = 0;
+    EPHaptic(UIImpactFeedbackStyleLight);
+    [UIView animateWithDuration:0.35 delay:0 usingSpringWithDamping:0.85 initialSpringVelocity:0.5 options:UIViewAnimationOptionBeginFromCurrentState animations:^{
+        self.panel.frame = pf; self.panel.layer.cornerRadius = 24;
+        self.capsule.alpha = self.capShadow.alpha = 0; self.dim.alpha = 1;
+        for (UIView *v in self.panel.contentView.subviews) v.alpha = 1;
+    } completion:nil];
+}
+- (void)closePanelAnimated:(BOOL)anim {
+    if (!self.opened) return;
+    self.opened = NO; self.editing = NO;
+    [self hideCard];
+    CGRect cf = [self capsuleFrame];
+    void (^a)(void) = ^{ // обратное схлопывание в капсулу
+        self.panel.frame = cf; self.panel.layer.cornerRadius = 22;
+        self.capsule.alpha = self.capShadow.alpha = 1; self.dim.alpha = 0;
+        for (UIView *v in self.panel.contentView.subviews) v.alpha = 0;
+    };
+    void (^d)(BOOL) = ^(BOOL f) { if (!self.opened) { self.panel.hidden = YES; self.dim.hidden = YES; [self refreshButtons]; } };
+    if (anim) [UIView animateWithDuration:0.3 delay:0 usingSpringWithDamping:0.9 initialSpringVelocity:0.3 options:UIViewAnimationOptionBeginFromCurrentState animations:a completion:d];
+    else { a(); d(YES); }
+}
+- (void)collapseNow { // мгновенно, без анимаций (блокировка, поворот, выключение)
+    self.opened = NO; self.editing = NO; self.cardOn = NO;
+    [self unloadCard];
+    self.panel.hidden = YES; self.dim.hidden = YES; self.dim.alpha = 0;
+    self.capsule.alpha = self.capShadow.alpha = 1;
+    [self refreshButtons];
+}
+- (void)dimTapped { [self closePanelAnimated:YES]; }
+
+// ---- карточка "Все приложения" ----
+- (void)toggleCard { self.cardOn ? [self hideCard] : [self showCard]; [self refreshButtons]; }
+- (void)toggleEdit {
+    if (self.editing) { self.editing = NO; [self save]; [self hideCard]; } // ✓ сохраняет и закрывает карточку
+    else { self.editing = YES; [self showCard]; }
+    [self refreshButtons]; [self.pinned reloadData]; [self.grid reloadData];
+}
+- (void)buildCard {
+    self.card = [[UIVisualEffectView alloc] initWithEffect:[UIBlurEffect effectWithStyle:UIBlurEffectStyleSystemMaterial]];
+    EPStyle(self.card, 24);
+    UITextField *tf = [UITextField new];
+    tf.placeholder = @"Поиск приложений"; tf.backgroundColor = UIColor.tertiarySystemFillColor;
+    tf.layer.cornerRadius = 10; tf.layer.cornerCurve = kCACornerCurveContinuous; tf.font = [UIFont systemFontOfSize:15];
+    tf.clearButtonMode = UITextFieldViewModeWhileEditing; tf.returnKeyType = UIReturnKeySearch;
+    tf.autocorrectionType = UITextAutocorrectionTypeNo; tf.autocapitalizationType = UITextAutocapitalizationTypeNone; tf.delegate = self;
+    UIImageView *mg = [[UIImageView alloc] initWithImage:[UIImage systemImageNamed:@"magnifyingglass"]];
+    mg.tintColor = UIColor.secondaryLabelColor; mg.contentMode = UIViewContentModeCenter; mg.frame = CGRectMake(0, 0, 30, 36);
+    tf.leftView = mg; tf.leftViewMode = UITextFieldViewModeAlways;
+    [tf addTarget:self action:@selector(searchChanged) forControlEvents:UIControlEventEditingChanged];
+    self.search = tf;
+    self.cardRecCap = EPCaption(@"Недавние", 11); self.cardOtherCap = EPCaption(@"Другие приложения", 11);
+    self.cardRecBtns = [NSMutableArray array];
+    for (NSInteger i = 0; i < MIN(4, (NSInteger)self.recent.count); i++) { UIButton *b = [self iconButton:self.recent[i] size:54]; [self.cardRecBtns addObject:b]; [self.card.contentView addSubview:b]; }
+    UICollectionViewFlowLayout *fl = [UICollectionViewFlowLayout new];
+    fl.minimumLineSpacing = 14; fl.minimumInteritemSpacing = 0; fl.sectionInset = UIEdgeInsetsMake(0, 10, 12, 10);
+    self.grid = [[UICollectionView alloc] initWithFrame:CGRectZero collectionViewLayout:fl];
+    self.grid.backgroundColor = UIColor.clearColor; self.grid.dataSource = self; self.grid.delegate = self;
+    self.grid.keyboardDismissMode = UIScrollViewKeyboardDismissModeOnDrag;
+    [self.grid registerClass:EPCell.class forCellWithReuseIdentifier:@"c"];
+    for (UIView *v in @[tf, self.cardRecCap, self.cardOtherCap, self.grid]) [self.card.contentView addSubview:v];
+    [[self root] addSubview:self.card];
+    [self refreshItems];
+    if (!gApps) EPRefreshApps(^{ [self refreshItems]; [self.grid reloadData]; });
+}
+- (void)layoutCard {
+    if (!self.card) return;
+    CGRect cf = [self cardFrame]; self.card.frame = cf;
+    CGFloat w = cf.size.width, y = 12;
+    self.search.frame = CGRectMake(12, y, w - 24, 36); y += 46;
+    BOOL rec = !self.search.text.length && self.cardRecBtns.count;
+    self.cardRecCap.hidden = !rec;
+    for (UIButton *b in self.cardRecBtns) b.hidden = !rec;
+    if (rec) {
+        self.cardRecCap.frame = CGRectMake(14, y, w - 28, 16); y += 20;
+        for (NSUInteger i = 0; i < self.cardRecBtns.count; i++) self.cardRecBtns[i].frame = CGRectMake(14 + i * 68, y, 54, 54);
+        y += 64;
+    }
+    self.cardOtherCap.frame = CGRectMake(14, y, w - 28, 16); y += 20;
+    UICollectionViewFlowLayout *fl = (UICollectionViewFlowLayout *)self.grid.collectionViewLayout;
+    fl.itemSize = CGSizeMake(floor((w - 20) / 3), 56 + 4 + 14 + 4); // сетка 3 колонки
+    [fl invalidateLayout];
+    self.grid.frame = CGRectMake(0, y, w, cf.size.height - y);
+}
+- (void)showCard {
+    if (self.cardOn || !self.opened) return;
+    self.cardOn = YES; [self buildCard]; [self layoutCard];
+    CGFloat dx = self.side == EPSideLeft ? -30 : 30;
+    self.card.alpha = 0; self.card.transform = CGAffineTransformScale(CGAffineTransformMakeTranslation(dx, 0), 0.92, 0.92);
+    [UIView animateWithDuration:0.35 delay:0 usingSpringWithDamping:0.85 initialSpringVelocity:0.5 options:0 animations:^{ self.card.alpha = 1; self.card.transform = CGAffineTransformIdentity; } completion:nil];
+}
+- (void)hideCard {
+    if (!self.cardOn) return;
+    self.cardOn = NO;
+    [self.search resignFirstResponder]; [[self root] endEditing:YES]; [self.window resignKeyWindow]; // возвращаем фокус
+    CGFloat dx = self.side == EPSideLeft ? -30 : 30;
+    [UIView animateWithDuration:0.25 animations:^{ self.card.alpha = 0; self.card.transform = CGAffineTransformScale(CGAffineTransformMakeTranslation(dx, 0), 0.92, 0.92); } completion:^(BOOL f) { if (!self.cardOn) [self unloadCard]; }];
+}
+- (void)unloadCard { // выгружаем сетку и поиск из памяти
+    [self.search resignFirstResponder]; [[self root] endEditing:YES]; [self.window resignKeyWindow];
+    [self.card removeFromSuperview];
+    self.card = nil; self.grid = nil; self.search = nil; self.items = nil; self.cardRecBtns = nil; self.cardRecCap = self.cardOtherCap = nil;
+}
+- (void)refreshItems {
+    NSString *q = self.search.text ?: @""; NSMutableArray *out = [NSMutableArray array];
+    for (NSDictionary *d in gApps) {
+        if (q.length) { if ([d[@"name"] rangeOfString:q options:NSCaseInsensitiveSearch | NSDiacriticInsensitiveSearch].location == NSNotFound) continue; }
+        else if ([self.recent containsObject:d[@"id"]]) continue; // "Другие" без недавних
+        [out addObject:d];
+    }
+    self.items = out;
+}
+- (void)searchChanged { [self refreshItems]; [self.grid reloadData]; [self layoutCard]; }
+- (void)textFieldDidBeginEditing:(UITextField *)tf { [self.window makeKeyWindow]; } // чтобы появилась клавиатура поверх SpringBoard
+- (BOOL)textFieldShouldReturn:(UITextField *)tf { [tf resignFirstResponder]; return YES; }
+
+// ---- запуск ----
+- (void)launch:(NSString *)bid {
+    NSMutableArray *r = [self.recent mutableCopy]; [r removeObject:bid]; [r insertObject:bid atIndex:0];
+    while (r.count > 4) [r removeLastObject];
+    self.recent = r; [self save];
+    [self closePanelAnimated:YES];
     SpringBoard *sb = (SpringBoard *)UIApplication.sharedApplication;
     if ([sb respondsToSelector:@selector(launchApplicationWithIdentifier:suspended:)]) [sb launchApplicationWithIdentifier:bid suspended:NO];
     else [[objc_getClass("LSApplicationWorkspace") defaultWorkspace] openApplicationWithBundleID:bid];
 }
 
-- (void)openSide:(EPSide)side {
-    if (self.haptics) [[[UIImpactFeedbackGenerator alloc] initWithStyle:UIImpactFeedbackStyleLight] impactOccurred];
-    self.openSide = side;
-    self.panel.transform = CGAffineTransformIdentity;
-    self.panel.frame = [self panelFrameForSide:side];
-    self.panel.transform = [self closedTransformForSide:side];
-    self.panel.hidden = NO;
-    self.dimView.hidden = NO;
-    [UIView animateWithDuration:0.32 delay:0 usingSpringWithDamping:0.85 initialSpringVelocity:0.6 options:UIViewAnimationOptionBeginFromCurrentState animations:^{
-        self.panel.transform = CGAffineTransformIdentity;
-        self.dimView.alpha = 1;
-    } completion:nil];
-}
-
-- (void)closeAnimated:(BOOL)animated {
-    if (self.openSide < 0) return;
-    EPSide side = (EPSide)self.openSide;
-    self.openSide = -1;
-    void (^anim)(void) = ^{ self.panel.transform = [self closedTransformForSide:side]; self.dimView.alpha = 0; };
-    void (^done)(BOOL) = ^(BOOL f) { if (self.openSide < 0) { self.panel.hidden = YES; self.dimView.hidden = YES; } };
-    if (animated) [UIView animateWithDuration:0.22 animations:anim completion:done];
-    else { anim(); done(YES); }
-}
-
-- (void)openSheet {
-    [self closeAnimated:NO];
-    if (!self.sheet) {
-        EPSheet *s = [EPSheet new];
-        self.sheet = s;
-        s.table.dataSource = self;
-        s.table.delegate = self;
-        [s.doneB addTarget:self action:@selector(sheetDone) forControlEvents:UIControlEventTouchUpInside];
-        [s.addB addTarget:self action:@selector(sheetAdd) forControlEvents:UIControlEventTouchUpInside];
-        [s.editB addTarget:self action:@selector(sheetEdit) forControlEvents:UIControlEventTouchUpInside];
-        [s.seg addTarget:self action:@selector(segChanged:) forControlEvents:UIControlEventValueChanged];
-        [s.slider addTarget:self action:@selector(sliderChanged:) forControlEvents:UIControlEventValueChanged];
-        [s.slider addTarget:self action:@selector(sliderEnded) forControlEvents:UIControlEventTouchUpInside | UIControlEventTouchUpOutside | UIControlEventTouchCancel];
-        [self.window.rootViewController.view addSubview:s];
-    }
-    self.picking = NO;
-    self.sheet.hidden = NO;
-    [self.window.rootViewController.view bringSubviewToFront:self.sheet];
-    [self refreshSheet];
-    [self layout];
-}
-
-- (void)refreshSheet {
-    EPSheet *s = self.sheet;
-    s.picking = self.picking;
-    s.titleL.text = self.picking ? @"Добавить приложение" : @"Стопка";
-    [s.doneB setTitle:self.picking ? @"Назад" : @"Готово" forState:UIControlStateNormal];
-    s.addB.hidden = s.editB.hidden = s.seg.hidden = s.slider.hidden = self.picking;
-    s.seg.selectedSegmentIndex = self.side;
-    s.slider.value = self.verticalPos;
-    if (self.picking && !self.installed) self.installed = EPInstalled();
-    [s.table setEditing:NO animated:NO];
-    [s.editB setTitle:@"Изм." forState:UIControlStateNormal];
-    [s.table reloadData];
-    [s setNeedsLayout];
-}
-
-- (void)sheetDone {
-    if (self.picking) { self.picking = NO; [self refreshSheet]; }
-    else { [self.sheet.table setEditing:NO animated:NO]; self.sheet.hidden = YES; }
-}
-
-- (void)sheetAdd {
-    self.picking = YES;
-    [self refreshSheet];
-    if ([self.sheet.table numberOfRowsInSection:0] > 0) [self.sheet.table scrollToRowAtIndexPath:[NSIndexPath indexPathForRow:0 inSection:0] atScrollPosition:UITableViewScrollPositionTop animated:NO];
-}
-
-- (void)sheetEdit {
-    UITableView *t = self.sheet.table;
-    [t setEditing:!t.editing animated:YES];
-    [self.sheet.editB setTitle:t.editing ? @"Ок" : @"Изм." forState:UIControlStateNormal];
-}
-
-- (void)segChanged:(UISegmentedControl *)s {
-    self.side = (EPSide)s.selectedSegmentIndex;
-    [self save];
-    [self rebuild];
-}
-
-- (void)sliderChanged:(UISlider *)s {
-    self.verticalPos = s.value;
-    [self layout];
-}
-
-- (void)sliderEnded { [self save]; }
-
-- (NSInteger)tableView:(UITableView *)t numberOfRowsInSection:(NSInteger)s {
-    return self.picking ? self.installed.count : self.apps.count;
-}
-
-- (UITableViewCell *)tableView:(UITableView *)t cellForRowAtIndexPath:(NSIndexPath *)i {
-    NSString *bid = self.picking ? self.installed[i.row] : self.apps[i.row];
-    UITableViewCell *c = [t dequeueReusableCellWithIdentifier:@"c"] ?: [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleSubtitle reuseIdentifier:@"c"];
-    c.backgroundColor = UIColor.clearColor;
-    c.textLabel.text = EPName(bid);
-    c.detailTextLabel.text = bid;
-    c.detailTextLabel.textColor = UIColor.secondaryLabelColor;
-    c.imageView.image = EPIcon(bid, 36);
-    c.imageView.layer.cornerRadius = 8;
-    c.imageView.clipsToBounds = YES;
-    c.accessoryType = (self.picking && [self.apps containsObject:bid]) ? UITableViewCellAccessoryCheckmark : UITableViewCellAccessoryNone;
+// ---- коллекции: стопка и сетка ----
+- (NSInteger)collectionView:(UICollectionView *)cv numberOfItemsInSection:(NSInteger)s { return cv == self.pinned ? self.apps.count : self.items.count; }
+- (UICollectionViewCell *)collectionView:(UICollectionView *)cv cellForItemAtIndexPath:(NSIndexPath *)i {
+    EPCell *c = [cv dequeueReusableCellWithReuseIdentifier:@"c" forIndexPath:i];
+    if (cv == self.pinned) { NSString *b = self.apps[i.item]; [c setBid:b name:EPName(b) side:52 mode:self.editing ? 1 : 0]; }
+    else { NSDictionary *d = self.items[i.item]; BOOL added = [self.apps containsObject:d[@"id"]]; [c setBid:d[@"id"] name:d[@"name"] side:56 mode:self.editing ? (added ? 3 : 2) : 0]; }
     return c;
 }
-
-- (BOOL)tableView:(UITableView *)t canEditRowAtIndexPath:(NSIndexPath *)i { return !self.picking; }
-- (BOOL)tableView:(UITableView *)t canMoveRowAtIndexPath:(NSIndexPath *)i { return !self.picking; }
-- (UITableViewCellEditingStyle)tableView:(UITableView *)t editingStyleForRowAtIndexPath:(NSIndexPath *)i { return self.picking ? UITableViewCellEditingStyleNone : UITableViewCellEditingStyleDelete; }
-
-- (void)tableView:(UITableView *)t commitEditingStyle:(UITableViewCellEditingStyle)style forRowAtIndexPath:(NSIndexPath *)i {
-    if (style != UITableViewCellEditingStyleDelete || self.picking) return;
-    NSMutableArray *m = [self.apps mutableCopy];
-    [m removeObjectAtIndex:i.row];
-    self.apps = m;
-    [t deleteRowsAtIndexPaths:@[i] withRowAnimation:UITableViewRowAnimationLeft];
-    [self save];
-    [self rebuild];
-}
-
-- (void)tableView:(UITableView *)t moveRowAtIndexPath:(NSIndexPath *)a toIndexPath:(NSIndexPath *)b {
-    NSMutableArray *m = [self.apps mutableCopy];
-    NSString *x = m[a.row];
-    [m removeObjectAtIndex:a.row];
-    [m insertObject:x atIndex:b.row];
-    self.apps = m;
-    [self save];
-    [self rebuild];
-}
-
-- (void)tableView:(UITableView *)t didSelectRowAtIndexPath:(NSIndexPath *)i {
-    [t deselectRowAtIndexPath:i animated:YES];
-    if (!self.picking) return;
-    NSString *bid = self.installed[i.row];
-    if (![self.apps containsObject:bid]) {
-        self.apps = [self.apps arrayByAddingObject:bid];
-        [self save];
-        [self rebuild];
+- (void)collectionView:(UICollectionView *)cv didSelectItemAtIndexPath:(NSIndexPath *)i {
+    if (cv == self.pinned) {
+        if (!self.editing) { [self launch:self.apps[i.item]]; return; }
+        NSMutableArray *m = [self.apps mutableCopy]; [m removeObjectAtIndex:i.item]; self.apps = m; [self save]; // удаление по "–"
+        [cv deleteItemsAtIndexPaths:@[i]]; [self resizePanel]; [self.grid reloadData];
+    } else {
+        NSString *bid = self.items[i.item][@"id"];
+        if (!self.editing) { [self launch:bid]; return; }
+        if ([self.apps containsObject:bid]) return;
+        self.apps = [self.apps arrayByAddingObject:bid]; [self save]; // добавление по "+"
+        [self.pinned reloadData]; [self resizePanel]; [cv reloadItemsAtIndexPaths:@[i]];
     }
-    self.picking = NO;
-    [self refreshSheet];
 }
-
+- (BOOL)collectionView:(UICollectionView *)cv canMoveItemAtIndexPath:(NSIndexPath *)i { return cv == self.pinned && self.editing; }
+- (void)collectionView:(UICollectionView *)cv moveItemAtIndexPath:(NSIndexPath *)a toIndexPath:(NSIndexPath *)b {
+    NSMutableArray *m = [self.apps mutableCopy]; NSString *x = m[a.item]; [m removeObjectAtIndex:a.item]; [m insertObject:x atIndex:b.item];
+    self.apps = m; [self save];
+}
+- (void)reorder:(UILongPressGestureRecognizer *)g { // перетаскивание порядка в режиме редактирования
+    UICollectionView *cv = self.pinned; CGPoint p = [g locationInView:cv];
+    if (!self.editing) return;
+    if (g.state == UIGestureRecognizerStateBegan) {
+        NSIndexPath *ip = [cv indexPathForItemAtPoint:p];
+        if (ip) self.reordering = [cv beginInteractiveMovementForItemAtIndexPath:ip];
+    } else if (g.state == UIGestureRecognizerStateChanged) { if (self.reordering) [cv updateInteractiveMovementTargetPosition:p]; }
+    else if (g.state == UIGestureRecognizerStateEnded) { if (self.reordering) [cv endInteractiveMovement]; self.reordering = NO; }
+    else { if (self.reordering) [cv cancelInteractiveMovement]; self.reordering = NO; }
+}
 @end
 
 %hook SpringBoard
 - (void)applicationDidFinishLaunching:(id)application {
     %orig;
-    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 3 * NSEC_PER_SEC), dispatch_get_main_queue(), ^{ [[EPController shared] start]; });
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 3 * NSEC_PER_SEC), dispatch_get_main_queue(), ^{
+        [[EPController shared] start];
+        EPRefreshApps(nil); // разовый прогрев списка; дальше обновление только по установке/удалению
+    });
 }
 %end
 
