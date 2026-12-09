@@ -74,12 +74,16 @@ static NSString *EPName(NSString *bid) {
     NSString *n = [a respondsToSelector:@selector(displayName)] ? [a displayName] : nil;
     return n.length ? n : bid;
 }
+static UIUserInterfaceStyle gStyle; // эффективный стиль (тема твика или системный)
 static UIImage *EPIcon(NSString *bid, CGFloat sz) {
-    NSString *key = [NSString stringWithFormat:@"%@@%d", bid, (int)sz];
+    UIUserInterfaceStyle st = gStyle ?: UIScreen.mainScreen.traitCollection.userInterfaceStyle;
+    NSString *key = [NSString stringWithFormat:@"%@@%d@%d", bid, (int)sz, (int)st];
     UIImage *i = [EPIcons() objectForKey:key];
     if (i) return i;
     if (![UIImage respondsToSelector:@selector(_applicationIconImageForBundleIdentifier:format:scale:)]) return nil;
-    UIImage *raw = [UIImage _applicationIconImageForBundleIdentifier:bid format:2 scale:UIScreen.mainScreen.scale];
+    __block UIImage *raw = nil;
+    UITraitCollection *tc = gStyle ? [UITraitCollection traitCollectionWithUserInterfaceStyle:st] : UIScreen.mainScreen.traitCollection;
+    [tc performAsCurrentTraitCollection:^{ raw = [UIImage _applicationIconImageForBundleIdentifier:bid format:2 scale:UIScreen.mainScreen.scale]; }];
     if (!raw) return nil;
     i = [[[UIGraphicsImageRenderer alloc] initWithSize:CGSizeMake(sz, sz)] imageWithActions:^(UIGraphicsImageRendererContext *c) { [raw drawInRect:CGRectMake(0, 0, sz, sz)]; }];
     [EPIcons() setObject:i forKey:key];
@@ -201,10 +205,9 @@ static UIWindowScene *EPFindScene(void) {
 @interface EPRootViewController : UIViewController
 @end
 
-@interface EPController : NSObject <UICollectionViewDataSource, UICollectionViewDelegate, UITextFieldDelegate>
+@interface EPController : NSObject <UICollectionViewDataSource, UICollectionViewDelegate, UITextFieldDelegate, UIGestureRecognizerDelegate>
 @property (nonatomic, strong) EPWindow *window;
 @property (nonatomic, strong) UIView *dim, *capShadow, *hit;
-@property (nonatomic, strong) UIImageView *chevron;
 @property (nonatomic, strong) UIVisualEffectView *capsule, *panel, *card;
 @property (nonatomic, strong) UICollectionView *pinned, *grid;
 @property (nonatomic, strong) UISearchTextField *search;
@@ -213,27 +216,23 @@ static UIWindowScene *EPFindScene(void) {
 @property (nonatomic, assign) EPSide side;
 @property (nonatomic, assign) CGFloat verticalPos, stripH, stripW, stripA;
 @property (nonatomic, assign) NSInteger theme, attempts;
-@property (nonatomic, assign) BOOL enabled, opened, closing, editing, cardOn, dragging, reordering, asleep, landscape, rotating;
+@property (nonatomic, assign) BOOL enabled, opened, closing, editing, cardOn, dragging, reordering, asleep, landscape;
 @property (nonatomic, copy) NSArray<NSString *> *apps;
 @property (nonatomic, copy) NSArray<NSDictionary *> *items;
 @property (nonatomic, assign) int tokLock, tokBlank;
 + (instancetype)shared;
 - (void)start;
 - (void)layout;
+- (void)styleChanged;
 - (void)rotateToSize:(CGSize)size coordinator:(id<UIViewControllerTransitionCoordinator>)co;
 @end
 
 @implementation EPRootViewController
 - (void)loadView { UIView *v = [UIView new]; v.backgroundColor = UIColor.clearColor; self.view = v; }
-- (void)viewDidLayoutSubviews {
-    [super viewDidLayoutSubviews];
-    EPController *c = [EPController shared];
-    if (c.rotating) return; // layout вызовет completion поворота
-    if (c.landscape) { // выход из альбомной: ждём, не начался ли поворот
-        dispatch_async(dispatch_get_main_queue(), ^{ if (!c.rotating) [c layout]; });
-        return;
-    }
-    [c layout];
+- (void)viewDidLayoutSubviews { [super viewDidLayoutSubviews]; [[EPController shared] layout]; }
+- (void)traitCollectionDidChange:(UITraitCollection *)prev {
+    [super traitCollectionDidChange:prev];
+    if (prev.userInterfaceStyle != self.traitCollection.userInterfaceStyle) [[EPController shared] styleChanged];
 }
 // поворот: без анимаций, портретные координаты выставляются пока панель скрыта
 - (void)viewWillTransitionToSize:(CGSize)size withTransitionCoordinator:(id<UIViewControllerTransitionCoordinator>)c {
@@ -256,9 +255,9 @@ static __weak UIWindow *gPrevKey; // окно SpringBoard, бывшее ключ
     v = [d objectForKey:@"side"]; self.side = (v && [v integerValue] == EPSideLeft) ? EPSideLeft : EPSideRight;
     v = [d objectForKey:@"verticalPos"]; self.verticalPos = v ? MIN(1, MAX(0, [v doubleValue])) : 0.5;
     self.apps = EPSplit([d stringForKey:@"apps"] ?: @"com.apple.mobilesafari,com.apple.camera,com.apple.mobilenotes,com.apple.calculator,com.apple.MobileSMS");
-    v = [d objectForKey:@"stripHeight"]; self.stripH = v ? MIN(140, MAX(40, [v doubleValue])) : 72;
-    v = [d objectForKey:@"stripWidth"]; self.stripW = v ? MIN(14, MAX(4, [v doubleValue])) : 6;
-    v = [d objectForKey:@"stripAlpha"]; self.stripA = v ? MIN(1, MAX(0.2, [v doubleValue])) : 0.75;
+    v = [d objectForKey:@"stripHeight"]; self.stripH = v ? MIN(140, MAX(40, [v doubleValue])) : 68;
+    v = [d objectForKey:@"stripWidth"]; self.stripW = v ? MIN(14, MAX(4, [v doubleValue])) : 4.5;
+    v = [d objectForKey:@"stripAlpha"]; self.stripA = v ? MIN(1, MAX(0.2, [v doubleValue])) : 0.55;
 }
 - (void)save {
     NSUserDefaults *d = [[NSUserDefaults alloc] initWithSuiteName:EP_SUITE];
@@ -266,8 +265,10 @@ static __weak UIWindow *gPrevKey; // окно SpringBoard, бывшее ключ
     [d setInteger:self.side forKey:@"side"];
     [d setDouble:self.verticalPos forKey:@"verticalPos"];
 }
-- (void)applyTheme { // 0 системная, 1 светлая, 2 тёмная
-    self.window.overrideUserInterfaceStyle = self.theme == 1 ? UIUserInterfaceStyleLight : self.theme == 2 ? UIUserInterfaceStyleDark : UIUserInterfaceStyleUnspecified;
+- (void)applyTheme { // 0 авто (реальный стиль экрана), 1 светлая, 2 тёмная
+    UIUserInterfaceStyle st = self.theme == 1 ? UIUserInterfaceStyleLight : self.theme == 2 ? UIUserInterfaceStyleDark : UIScreen.mainScreen.traitCollection.userInterfaceStyle;
+    gStyle = st;
+    self.window.overrideUserInterfaceStyle = st;
 }
 
 - (void)start {
@@ -294,6 +295,10 @@ static __weak UIWindow *gPrevKey; // окно SpringBoard, бывшее ключ
     void (^changed)(int) = ^(int x) { [w appsChanged]; };
     notify_register_dispatch("com.apple.mobile.application_installed", &t, dispatch_get_main_queue(), changed);
     notify_register_dispatch("com.apple.mobile.application_uninstalled", &t, dispatch_get_main_queue(), changed);
+    [UIDevice.currentDevice beginGeneratingDeviceOrientationNotifications];
+    void (^oc)(NSNotification *) = ^(NSNotification *n) { [w orientationMaybeChanged]; };
+    [NSNotificationCenter.defaultCenter addObserverForName:UIDeviceOrientationDidChangeNotification object:nil queue:NSOperationQueue.mainQueue usingBlock:oc];
+    [NSNotificationCenter.defaultCenter addObserverForName:UIApplicationDidChangeStatusBarOrientationNotification object:nil queue:NSOperationQueue.mainQueue usingBlock:oc];
 }
 - (void)sleepCheck { // экран погас или устройство заблокировано: UI полностью спит
     uint64_t l = 0, b = 0;
@@ -302,7 +307,7 @@ static __weak UIWindow *gPrevKey; // окно SpringBoard, бывшее ключ
     [self applyState];
 }
 - (void)applyState {
-    BOOL vis = self.enabled && !self.asleep;
+    BOOL vis = self.enabled && !self.asleep && !self.landscape;
     self.window.hidden = !vis;
     if (!vis) [self collapseNow];
 }
@@ -336,19 +341,21 @@ static __weak UIWindow *gPrevKey; // окно SpringBoard, бывшее ключ
     self.dim.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
     self.dim.backgroundColor = [UIColor colorWithWhite:0 alpha:0.12]; self.dim.alpha = 0; self.dim.hidden = YES;
     [self.dim addGestureRecognizer:[[UITapGestureRecognizer alloc] initWithTarget:self action:@selector(dimTapped)]];
+    [self.dim addGestureRecognizer:[self backPan]];
     [root addSubview:self.dim];
-    self.capShadow = [UIView new]; // тень отдельным вью: у blur-вью clipsToBounds
+    self.capShadow = [UIView new];
     self.capShadow.userInteractionEnabled = NO;
-    self.capShadow.layer.shadowColor = UIColor.blackColor.CGColor; self.capShadow.layer.shadowOpacity = 0.2;
-    self.capShadow.layer.shadowOffset = CGSizeMake(0, 2); self.capShadow.layer.shadowRadius = 6;
+    self.capShadow.layer.shadowColor = UIColor.blackColor.CGColor; self.capShadow.layer.shadowOpacity = 0.12;
+    self.capShadow.layer.shadowOffset = CGSizeMake(0, 1); self.capShadow.layer.shadowRadius = 2;
     [root addSubview:self.capShadow];
-    self.capsule = [[UIVisualEffectView alloc] initWithEffect:[UIBlurEffect effectWithStyle:UIBlurEffectStyleSystemMaterial]];
-    EPStyle(self.capsule, 3); self.capsule.userInteractionEnabled = NO; // обводка 0.5 pt, касания принимает hit
+    self.capsule = [[UIVisualEffectView alloc] initWithEffect:[UIBlurEffect effectWithStyle:UIBlurEffectStyleSystemChromeMaterial]];
+    EPStyle(self.capsule, 3); self.capsule.layer.borderWidth = 0; self.capsule.userInteractionEnabled = NO; // без рамки и бликов
+    UIView *tint = [UIView new]; // адаптивная тонировка: на светлом серая, на тёмном приглушённо-светлая
+    tint.backgroundColor = [UIColor.labelColor colorWithAlphaComponent:0.28];
+    tint.frame = self.capsule.contentView.bounds; tint.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
+    [self.capsule.contentView addSubview:tint];
     [root addSubview:self.capsule];
-    self.chevron = [UIImageView new]; // глиф вне blur-вью, чтобы не обрезался
-    self.chevron.contentMode = UIViewContentModeCenter; self.chevron.tintColor = UIColor.secondaryLabelColor; self.chevron.userInteractionEnabled = NO;
-    [root addSubview:self.chevron];
-    self.hit = [UIView new]; self.hit.backgroundColor = UIColor.clearColor; // невидимая зона 24 pt поверх индикатора
+    self.hit = [UIView new]; self.hit.backgroundColor = UIColor.clearColor; // зона касания 24 pt x (stripH + 24)
     UILongPressGestureRecognizer *lp = [[UILongPressGestureRecognizer alloc] initWithTarget:self action:@selector(capDrag:)];
     lp.minimumPressDuration = 0.35;
     UITapGestureRecognizer *tp = [[UITapGestureRecognizer alloc] initWithTarget:self action:@selector(capTap)];
@@ -377,19 +384,11 @@ static __weak UIWindow *gPrevKey; // окно SpringBoard, бывшее ключ
     if (self.dragging) return;
     CGRect f = [self capsuleFrame];
     self.hit.frame = [self hitFrame];
-    for (UIView *v in @[self.capShadow, self.capsule, self.chevron]) v.transform = CGAffineTransformIdentity;
+    self.capsule.transform = self.capShadow.transform = CGAffineTransformIdentity;
     self.capShadow.frame = self.capsule.frame = f;
     self.capsule.layer.cornerRadius = f.size.width / 2.0;
     self.capShadow.layer.shadowPath = [UIBezierPath bezierPathWithRoundedRect:self.capShadow.bounds cornerRadius:f.size.width / 2.0].CGPath;
-    NSInteger tag = self.side + 1;
-    if (self.chevron.tag != tag) { // глиф смотрит внутрь экрана
-        self.chevron.tag = tag;
-        UIImageSymbolConfiguration *c = [UIImageSymbolConfiguration configurationWithPointSize:12 weight:UIImageSymbolWeightSemibold];
-        self.chevron.image = [UIImage systemImageNamed:(self.side == EPSideLeft ? @"chevron.compact.right" : @"chevron.compact.left") withConfiguration:c];
-    }
-    self.chevron.bounds = CGRectMake(0, 0, 16, 24);
-    self.chevron.center = CGPointMake(CGRectGetMidX(f), CGRectGetMidY(f));
-    if (!self.opened && !self.closing) self.capsule.alpha = self.capShadow.alpha = self.chevron.alpha = self.stripA;
+    if (!self.opened && !self.closing) self.capsule.alpha = self.capShadow.alpha = self.stripA; // настройки применяются сразу
 }
 - (CGFloat)panelHeight {
     CGSize b = [self root].bounds.size; UIEdgeInsets s = self.window.safeAreaInsets;
@@ -413,37 +412,22 @@ static __weak UIWindow *gPrevKey; // окно SpringBoard, бывшее ключ
 }
 - (void)layout {
     UIView *root = [self root]; if (!root || !self.capsule) return;
-    CGSize b = root.bounds.size;
-    if (b.width > b.height) { if (!self.landscape) [self enterLandscape]; return; } // запасной детектор альбомной
-    if (self.landscape && !self.rotating) { self.landscape = NO; root.hidden = NO; [UIView animateWithDuration:0.2 animations:^{ root.alpha = 1; }]; }
+    if ([self isLandscapeNow]) { if (!self.landscape) [self enterLandscape]; return; }
+    if (self.landscape) { [self leaveLandscape]; return; }
     [self layoutCapsule];
     if (self.opened) { self.panel.frame = [self panelFrame]; [self layoutPanelContents]; }
     if (self.cardOn) [self layoutCard];
 }
 
 // ---- поворот ----
-- (void)enterLandscape { // в альбомной сразу полностью скрываем всё
+- (void)enterLandscape {
     self.landscape = YES;
-    [UIView performWithoutAnimation:^{
-        [CATransaction begin]; [CATransaction setDisableActions:YES];
-        [self collapseNow]; UIView *r = [self root]; r.alpha = 0; r.hidden = YES;
-        [CATransaction commit];
-    }];
+    [self collapseNow];
+    self.window.hidden = YES;
 }
 - (void)rotateToSize:(CGSize)size coordinator:(id<UIViewControllerTransitionCoordinator>)co {
-    UIView *root = [self root];
     if (size.width > size.height) { [self enterLandscape]; return; }
-    self.rotating = YES;
-    [UIView performWithoutAnimation:^{
-        [CATransaction begin]; [CATransaction setDisableActions:YES];
-        [self collapseNow]; root.alpha = 0; // скрыто на время поворота
-        [CATransaction commit];
-    }];
-    [co animateAlongsideTransition:nil completion:^(id<UIViewControllerTransitionCoordinatorContext> c) {
-        self.rotating = NO; self.landscape = NO;
-        [UIView performWithoutAnimation:^{ root.hidden = NO; [self layout]; }]; // портретные координаты без анимации
-        [UIView animateWithDuration:0.2 animations:^{ root.alpha = 1; }];       // плавно проявляем только alpha
-    }];
+    if (self.landscape) [self leaveLandscape];
 }
 
 // ---- капсула: жесты ----
@@ -458,20 +442,19 @@ static __weak UIWindow *gPrevKey; // окно SpringBoard, бывшее ключ
     CGSize b = root.bounds.size; UIEdgeInsets s = self.window.safeAreaInsets; CGFloat H = self.stripH + 24;
     if (g.state == UIGestureRecognizerStateBegan) {
         self.dragging = YES; EPHaptic(UIImpactFeedbackStyleMedium);
-        self.chevron.tintColor = UIColor.labelColor; // подсветка при удержании
         [UIView animateWithDuration:0.2 delay:0 usingSpringWithDamping:0.7 initialSpringVelocity:0 options:0 animations:^{
             self.capsule.transform = self.capShadow.transform = CGAffineTransformMakeScale(1.6, 1.12);
-            self.chevron.transform = CGAffineTransformMakeScale(1.25, 1.25);
+            self.capsule.alpha = self.capShadow.alpha = 0.9; // при удержании ярче
         } completion:nil];
     } else if (g.state == UIGestureRecognizerStateChanged) {
         CGFloat cx = MIN(b.width - 12, MAX(12, p.x)), cy = MIN(b.height - s.bottom - 8 - H / 2, MAX(s.top + 8 + H / 2, p.y));
-        self.hit.center = self.capsule.center = self.capShadow.center = self.chevron.center = CGPointMake(cx, cy);
-    } else { // отпускание: прилипаем к ближайшему краю и сохраняем
+        self.hit.center = self.capsule.center = self.capShadow.center = CGPointMake(cx, cy);
+    } else {
         CGPoint c = self.hit.center;
         self.side = c.x < b.width / 2 ? EPSideLeft : EPSideRight;
         CGFloat top = s.top + 8, usable = (b.height - s.bottom - 8) - top - H;
         self.verticalPos = MIN(1, MAX(0, (c.y - H / 2 - top) / usable));
-        self.dragging = NO; self.chevron.tintColor = UIColor.secondaryLabelColor; [self save];
+        self.dragging = NO; [self save];
         [UIView animateWithDuration:0.3 delay:0 usingSpringWithDamping:0.8 initialSpringVelocity:0.3 options:0 animations:^{ [self layoutCapsule]; } completion:nil];
     }
 }
@@ -496,6 +479,7 @@ static __weak UIWindow *gPrevKey; // окно SpringBoard, бывшее ключ
     [self.gridB setImage:[UIImage systemImageNamed:@"square.grid.2x2" withConfiguration:[UIImageSymbolConfiguration configurationWithPointSize:15 weight:UIImageSymbolWeightSemibold]] forState:UIControlStateNormal];
     [self.gridB addTarget:self action:@selector(toggleCard) forControlEvents:UIControlEventTouchUpInside];
     for (UIView *v in @[self.pinned, self.editB, self.gridB]) [self.panel.contentView addSubview:v];
+    [self.panel addGestureRecognizer:[self backPan]];
     [[self root] addSubview:self.panel];
 }
 - (void)refreshPanel {
@@ -524,18 +508,69 @@ static __weak UIWindow *gPrevKey; // окно SpringBoard, бывшее ключ
 - (void)resizePanel { [UIView animateWithDuration:0.25 animations:^{ self.panel.frame = [self panelFrame]; [self layoutPanelContents]; }]; }
 
 // ---- открытие/закрытие: морфинг из капсулы как у HUD громкости ----
-- (void)openPanel { // вытягивание из кромки: 0.34 c, spring 0.84 / 0.6
-    if (self.opened || !self.enabled) return;
+- (void)styleChanged {
+    [EPIcons() removeAllObjects];
+    [self applyTheme];
+    [self.pinned reloadData]; [self.grid reloadData];
+}
+- (void)syncStyle { // страховка: у окна с override нет traitCollectionDidChange при смене системной темы
+    if (self.theme == 0 && UIScreen.mainScreen.traitCollection.userInterfaceStyle != gStyle) [self styleChanged];
+}
+// ---- ориентация: в альбомной твик полностью выключен ----
+- (BOOL)isLandscapeNow {
+    if (UIInterfaceOrientationIsLandscape(self.window.windowScene.interfaceOrientation)) return YES;
+    CGSize b = [self root].bounds.size;
+    return !self.window.hidden && b.width > b.height; // у скрытого окна bounds устарели, не доверяем им
+}
+- (void)leaveLandscape { // возврат в портрет: без анимаций перемещения
+    [UIView performWithoutAnimation:^{
+        [CATransaction begin]; [CATransaction setDisableActions:YES];
+        self.landscape = NO;
+        self.window.hidden = !(self.enabled && !self.asleep);
+        [[self root] layoutIfNeeded];
+        [self layoutCapsule];
+        [CATransaction commit];
+    }];
+}
+// У скрытого окна нет layout/rotation колбэков, поэтому выход из альбомной ловим по системным событиям (без таймеров-циклов)
+- (void)syncOrientation {
+    if (!self.window) return;
+    if ([self isLandscapeNow]) { if (!self.landscape) [self enterLandscape]; }
+    else if (self.landscape) [self leaveLandscape];
+}
+- (void)orientationMaybeChanged {
+    for (NSNumber *d in @[@0.6, @1.5]) dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(d.doubleValue * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{ [self syncOrientation]; });
+}
+// ---- закрытие свайпом назад ----
+- (UIPanGestureRecognizer *)backPan {
+    UIPanGestureRecognizer *p = [[UIPanGestureRecognizer alloc] initWithTarget:self action:@selector(swipeBack:)];
+    p.delegate = self; return p;
+}
+- (BOOL)gestureRecognizerShouldBegin:(UIGestureRecognizer *)g {
+    if (self.editing || self.reordering || ![g isKindOfClass:UIPanGestureRecognizer.class]) return NO;
+    CGPoint v = [(UIPanGestureRecognizer *)g velocityInView:g.view];
+    BOOL toEdge = self.side == EPSideLeft ? v.x < 0 : v.x > 0;
+    return toEdge && fabs(v.x) > fabs(v.y) * 1.5; // только горизонтальный жест, вертикальный скролл не трогаем
+}
+- (BOOL)gestureRecognizer:(UIGestureRecognizer *)a shouldRecognizeSimultaneouslyWithGestureRecognizer:(UIGestureRecognizer *)b { return YES; }
+- (void)swipeBack:(UIPanGestureRecognizer *)g {
+    if (g.state != UIGestureRecognizerStateChanged || !self.opened) return;
+    CGFloat tx = [g translationInView:g.view].x;
+    if (self.side == EPSideLeft ? tx < -28 : tx > 28) { g.enabled = NO; g.enabled = YES; [self closePanelAnimated:YES]; }
+}
+- (void)openPanel {
+    if (self.opened || !self.enabled || self.landscape) return;
     self.opened = YES; self.closing = NO;
+    [self syncStyle];
     [self buildPanel]; [self refreshPanel];
     CGRect pf = [self panelFrame], ef = [self edgeFrame];
     self.panel.hidden = NO; self.dim.hidden = NO; self.hit.hidden = YES;
+    self.panel.transform = CGAffineTransformIdentity; self.panel.alpha = 1;
     self.capsule.alpha = self.capShadow.alpha = 0; // два blur-вью одновременно не показываем
     self.panel.frame = ef; self.panel.layer.cornerRadius = 4;
     [self layoutPanelContents];
     for (UIView *v in self.panel.contentView.subviews) { v.alpha = 0; v.transform = CGAffineTransformMakeScale(0.85, 0.85); }
     EPHaptic(UIImpactFeedbackStyleLight);
-    [UIView animateWithDuration:0.08 animations:^{ self.chevron.alpha = 0; }]; // шеврон растворяется за 0.08 c
     [UIView animateWithDuration:0.34 delay:0 usingSpringWithDamping:0.84 initialSpringVelocity:0.6 options:UIViewAnimationOptionBeginFromCurrentState animations:^{
         self.panel.frame = pf; self.panel.layer.cornerRadius = 24; self.dim.alpha = 1;
         for (UIView *v in self.panel.contentView.subviews) { v.alpha = 1; v.transform = CGAffineTransformIdentity; }
@@ -543,29 +578,39 @@ static __weak UIWindow *gPrevKey; // окно SpringBoard, бывшее ключ
 }
 - (void)closePanelAnimated:(BOOL)anim {
     if (!self.opened) return;
-    self.opened = NO; self.closing = YES; self.editing = NO; // closing держит индикатор невидимым на всей анимации
+    self.opened = NO; self.closing = YES; self.editing = NO; // closing держит полоску невидимой всю анимацию
     [self hideCard];
-    CGRect ef = [self edgeFrame];
-    void (^a)(void) = ^{
-        self.panel.frame = ef; self.panel.layer.cornerRadius = 4; self.dim.alpha = 0;
-        for (UIView *v in self.panel.contentView.subviews) { v.alpha = 0; v.transform = CGAffineTransformMakeScale(0.85, 0.85); }
+    CGFloat tx = self.side == EPSideLeft ? -110 : 110;
+    void (^a)(void) = ^{ // панель не сжимается (нет белого кадра блюра), а уезжает за край
+        self.panel.transform = CGAffineTransformScale(CGAffineTransformMakeTranslation(tx, 0), 0.94, 0.94);
+        self.panel.alpha = 0; self.dim.alpha = 0;
     };
     void (^d)(BOOL) = ^(BOOL f) {
         if (self.opened) return;
-        self.panel.hidden = YES; self.dim.hidden = YES; self.closing = NO; self.hit.hidden = NO;
-        for (UIView *v in self.panel.contentView.subviews) v.transform = CGAffineTransformIdentity;
+        self.panel.hidden = YES; self.dim.hidden = YES;
+        self.panel.transform = CGAffineTransformIdentity; self.panel.alpha = 1; self.panel.layer.cornerRadius = 24;
+        for (UIView *v in self.panel.contentView.subviews) { v.transform = CGAffineTransformIdentity; v.alpha = 1; }
+        self.closing = NO; self.hit.hidden = NO;
         [self refreshButtons];
-        [UIView animateWithDuration:0.15 animations:^{ self.capsule.alpha = self.capShadow.alpha = self.chevron.alpha = self.stripA; }]; // только после скрытия панели
+        [self layoutCapsule];
+        CGFloat sx = self.side == EPSideLeft ? -12 : 12; // полоска выдвигается от кромки, как Home Indicator
+        self.capsule.alpha = self.capShadow.alpha = 0;
+        self.capsule.transform = self.capShadow.transform = CGAffineTransformMakeTranslation(sx, 0);
+        [UIView animateWithDuration:0.3 delay:0 usingSpringWithDamping:0.8 initialSpringVelocity:0.4 options:0 animations:^{
+            self.capsule.transform = self.capShadow.transform = CGAffineTransformIdentity;
+            self.capsule.alpha = self.capShadow.alpha = self.stripA;
+        } completion:nil];
     };
-    if (anim) [UIView animateWithDuration:0.3 delay:0 usingSpringWithDamping:0.9 initialSpringVelocity:0.3 options:UIViewAnimationOptionBeginFromCurrentState animations:a completion:d];
+    if (anim) [UIView animateWithDuration:0.28 delay:0 usingSpringWithDamping:0.88 initialSpringVelocity:0.4 options:UIViewAnimationOptionBeginFromCurrentState animations:a completion:d];
     else { a(); d(YES); }
 }
 - (void)collapseNow { // мгновенно, без анимаций
     self.opened = NO; self.closing = NO; self.editing = NO; self.cardOn = NO;
     [self unloadCard];
     self.panel.hidden = YES; self.dim.hidden = YES; self.dim.alpha = 0; self.hit.hidden = NO;
+    self.panel.transform = CGAffineTransformIdentity; self.panel.alpha = 1;
     for (UIView *v in self.panel.contentView.subviews) { v.transform = CGAffineTransformIdentity; v.alpha = 1; }
-    self.capsule.alpha = self.capShadow.alpha = self.chevron.alpha = self.stripA;
+    self.capsule.alpha = self.capShadow.alpha = self.stripA;
     [self refreshButtons];
 }
 - (void)dimTapped { [self closePanelAnimated:YES]; }
