@@ -11,3 +11,5 @@ EdgePanel_CFLAGS = -fobjc-arc -Wno-deprecated-declarations
 EdgePanel_FRAMEWORKS = UIKit
 
 include $(THEOS_MAKE_PATH)/tweak.mk
+SUBPROJECTS += edgepanelprefs
+include $(THEOS_MAKE_PATH)/aggregate.mk
