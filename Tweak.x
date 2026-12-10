@@ -395,13 +395,17 @@ static __weak UIWindow *gPrevKey; // окно SpringBoard, бывшее ключ
 }
 - (void)layoutCapsule {
     if (self.dragging) return;
-    CGRect f = [self capsuleFrame];
-    self.hit.frame = [self hitFrame];
-    self.capsule.transform = self.capShadow.transform = CGAffineTransformIdentity;
-    self.capShadow.frame = self.capsule.frame = f;
-    self.capsule.layer.cornerRadius = f.size.width / 2.0;
-    self.capShadow.layer.shadowPath = [UIBezierPath bezierPathWithRoundedRect:self.capShadow.bounds cornerRadius:f.size.width / 2.0].CGPath;
-    if (!self.opened && !self.closing) self.capsule.alpha = self.capShadow.alpha = self.stripA; // настройки применяются сразу
+    CGRect f = [self capsuleFrame], h = [self hitFrame];
+    [UIView performWithoutAnimation:^{ // полоска никогда не анимирует перемещение при перестроениях SpringBoard
+        [CATransaction begin]; [CATransaction setDisableActions:YES];
+        self.hit.frame = h;
+        self.capsule.transform = self.capShadow.transform = CGAffineTransformIdentity;
+        self.capShadow.frame = self.capsule.frame = f;
+        self.capsule.layer.cornerRadius = f.size.width / 2.0;
+        self.capShadow.layer.shadowPath = [UIBezierPath bezierPathWithRoundedRect:self.capShadow.bounds cornerRadius:f.size.width / 2.0].CGPath;
+        [CATransaction commit];
+    }];
+    if (!self.opened && !self.closing) self.capsule.alpha = self.capShadow.alpha = self.stripA;
 }
 - (CGFloat)panelHeight {
     CGSize b = [self root].bounds.size; UIEdgeInsets s = self.window.safeAreaInsets;
@@ -468,7 +472,13 @@ static __weak UIWindow *gPrevKey; // окно SpringBoard, бывшее ключ
         CGFloat top = s.top + 8, usable = (b.height - s.bottom - 8) - top - H;
         self.verticalPos = MIN(1, MAX(0, (c.y - H / 2 - top) / usable));
         self.dragging = NO; [self save];
-        [UIView animateWithDuration:0.3 delay:0 usingSpringWithDamping:0.8 initialSpringVelocity:0.3 options:0 animations:^{ [self layoutCapsule]; } completion:nil];
+        [UIView animateWithDuration:0.3 delay:0 usingSpringWithDamping:0.8 initialSpringVelocity:0.3 options:0 animations:^{
+            CGRect f = [self capsuleFrame]; CGPoint c = CGPointMake(CGRectGetMidX(f), CGRectGetMidY(f));
+            self.capsule.transform = self.capShadow.transform = CGAffineTransformIdentity;
+            self.capsule.center = self.capShadow.center = c;
+            self.hit.center = CGPointMake(CGRectGetMidX([self hitFrame]), CGRectGetMidY([self hitFrame]));
+            self.capsule.alpha = self.capShadow.alpha = self.stripA;
+        } completion:^(BOOL x) { [self layoutCapsule]; }];
     }
 }
 
@@ -540,12 +550,22 @@ static __weak UIWindow *gPrevKey; // окно SpringBoard, бывшее ключ
         [CATransaction commit];
     }];
 }
-// У скрытого окна нет layout/rotation колбэков, поэтому выход из альбомной ловим по системным событиям (без таймеров-циклов)
-// Ландшафт: мгновенно всё свернуть и скрыть окно. Портрет: через 0.25 c без анимаций вернуть (проверка повторяется через 0.7 c)
+// Возврат из ландшафта: окно скрыто до конца системной анимации игры, затем проявляется по alpha на готовом портретном экране
 - (void)orientationChanged {
     if (!self.window) return;
     if (EPTrimLandscape()) { if (!self.landscape) [self enterLandscape]; return; }
-    for (NSNumber *d in @[@0.25, @0.7]) dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(d.doubleValue * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{ [self syncOrientation]; });
+    if (!self.landscape) return;
+    for (NSNumber *d in @[@0.55, @0.9]) dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(d.doubleValue * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+        if (!self.landscape || EPTrimLandscape()) return; // уже вернулись или снова ландшафт
+        UIView *root = [self root];
+        [UIView performWithoutAnimation:^{
+            [CATransaction begin]; [CATransaction setDisableActions:YES];
+            root.alpha = 0;
+            [self leaveLandscape]; // портретные координаты без анимации, окно снова видимо
+            [CATransaction commit];
+        }];
+        [UIView animateWithDuration:0.15 animations:^{ root.alpha = 1; }];
+    });
 }
 - (void)unloadPanel { // панель и стопка выгружаются из памяти, остаётся только полоска
     [self.panel removeFromSuperview];
@@ -574,45 +594,43 @@ static __weak UIWindow *gPrevKey; // окно SpringBoard, бывшее ключ
     CGFloat tx = [g translationInView:g.view].x;
     if (self.side == EPSideLeft ? tx < -28 : tx > 28) { g.enabled = NO; g.enabled = YES; [self closePanelAnimated:YES]; }
 }
-- (void)openPanel {
+- (void)openPanel { // Fluid: сдвиг от края + масштаб 0.90 -> 1.0
     if (self.opened || !self.enabled || self.landscape) return;
     self.opened = YES; self.closing = NO;
     [self syncStyle];
     [self buildPanel]; [self refreshPanel];
-    CGRect pf = [self panelFrame], ef = [self edgeFrame];
+    CGFloat tx = self.side == EPSideLeft ? -60 : 60;
     self.panel.hidden = NO; self.dim.hidden = NO; self.hit.hidden = YES;
-    self.panel.transform = CGAffineTransformIdentity; self.panel.alpha = 1;
-    self.capsule.alpha = self.capShadow.alpha = 0; // два blur-вью одновременно не показываем
-    self.panel.frame = ef; self.panel.layer.cornerRadius = 4;
+    self.panel.transform = CGAffineTransformIdentity;
+    self.panel.frame = [self panelFrame]; self.panel.layer.cornerRadius = 24; // сразу финальный frame
     [self layoutPanelContents];
-    for (UIView *v in self.panel.contentView.subviews) { v.alpha = 0; v.transform = CGAffineTransformMakeScale(0.85, 0.85); }
+    for (UIView *v in self.panel.contentView.subviews) { v.alpha = 1; v.transform = CGAffineTransformIdentity; }
+    self.panel.alpha = 0;
+    self.panel.transform = CGAffineTransformConcat(CGAffineTransformMakeScale(0.90, 0.90), CGAffineTransformMakeTranslation(tx, 0));
     EPHaptic(UIImpactFeedbackStyleLight);
-    [UIView animateWithDuration:0.34 delay:0 usingSpringWithDamping:0.84 initialSpringVelocity:0.6 options:UIViewAnimationOptionBeginFromCurrentState animations:^{
-        self.panel.frame = pf; self.panel.layer.cornerRadius = 24; self.dim.alpha = 1;
-        for (UIView *v in self.panel.contentView.subviews) { v.alpha = 1; v.transform = CGAffineTransformIdentity; }
+    [UIView animateWithDuration:0.15 animations:^{ self.capsule.alpha = self.capShadow.alpha = 0; }]; // полоска растворяется
+    [UIView animateWithDuration:0.36 delay:0 usingSpringWithDamping:0.90 initialSpringVelocity:0.35 options:UIViewAnimationOptionBeginFromCurrentState animations:^{
+        self.panel.transform = CGAffineTransformIdentity; self.panel.alpha = 1; self.dim.alpha = 1;
     } completion:nil];
 }
-// Зеркальный морфинг: содержимое растворяется, панель (alpha 1) пружинно втягивается в полоску, затем проявляется полоска
 - (void)closePanelAnimated:(BOOL)anim {
     if (!self.opened) return;
-    self.opened = NO; self.closing = YES; self.editing = NO;
+    self.opened = NO; self.closing = YES; self.editing = NO; // closing держит полоску невидимой, пока панель уходит
     [self hideCard];
-    CGRect cf = [self capsuleFrame];
-    NSArray *items = [self.panel.contentView.subviews copy];
+    CGFloat tx = self.side == EPSideLeft ? -60 : 60;
     void (^fin)(BOOL) = ^(BOOL f) {
         if (self.opened) return; // успели открыть снова
         [self unloadPanel];
         self.dim.hidden = YES; self.dim.alpha = 0; self.closing = NO; self.hit.hidden = NO;
         self.capsule.alpha = self.capShadow.alpha = self.stripA;
     };
-    if (!anim) { fin(YES); return; }
-    [UIView animateWithDuration:0.12 animations:^{
-        for (UIView *v in items) { v.alpha = 0; v.transform = CGAffineTransformMakeScale(0.82, 0.82); }
-    }];
-    [UIView animateWithDuration:0.30 delay:0 usingSpringWithDamping:0.86 initialSpringVelocity:0.5 options:UIViewAnimationOptionBeginFromCurrentState animations:^{
-        self.panel.frame = cf; self.panel.layer.cornerRadius = cf.size.width / 2.0; self.dim.alpha = 0;
+    if (!anim) { [self unloadCard]; fin(YES); return; }
+    self.capsule.alpha = self.capShadow.alpha = 0;
+    [UIView animateWithDuration:0.34 delay:0 usingSpringWithDamping:0.92 initialSpringVelocity:0.2 options:UIViewAnimationOptionBeginFromCurrentState animations:^{
+        self.panel.transform = CGAffineTransformConcat(CGAffineTransformMakeScale(0.90, 0.90), CGAffineTransformMakeTranslation(tx, 0));
+        self.panel.alpha = 0; self.dim.alpha = 0;
     } completion:fin];
-    [UIView animateWithDuration:0.10 delay:0.20 options:UIViewAnimationOptionBeginFromCurrentState animations:^{
+    [UIView animateWithDuration:0.18 delay:0.14 options:UIViewAnimationOptionBeginFromCurrentState animations:^{ // полоска проявляется на месте
         self.capsule.alpha = self.capShadow.alpha = self.stripA;
     } completion:nil];
 }
@@ -667,16 +685,22 @@ static __weak UIWindow *gPrevKey; // окно SpringBoard, бывшее ключ
 - (void)showCard {
     if (self.cardOn || !self.opened) return;
     self.cardOn = YES; [self buildCard]; [self layoutCard];
-    CGFloat dx = self.side == EPSideLeft ? -30 : 30;
-    self.card.alpha = 0; self.card.transform = CGAffineTransformScale(CGAffineTransformMakeTranslation(dx, 0), 0.92, 0.92);
-    [UIView animateWithDuration:0.35 delay:0 usingSpringWithDamping:0.85 initialSpringVelocity:0.5 options:0 animations:^{ self.card.alpha = 1; self.card.transform = CGAffineTransformIdentity; } completion:nil];
+    CGFloat tx = self.side == EPSideLeft ? -70 : 70;
+    self.card.alpha = 0;
+    self.card.transform = CGAffineTransformConcat(CGAffineTransformMakeScale(0.92, 0.92), CGAffineTransformMakeTranslation(tx, 0));
+    [UIView animateWithDuration:0.36 delay:0 usingSpringWithDamping:0.90 initialSpringVelocity:0.35 options:0 animations:^{
+        self.card.alpha = 1; self.card.transform = CGAffineTransformIdentity;
+    } completion:nil];
 }
 - (void)hideCard {
     if (!self.cardOn) return;
     self.cardOn = NO;
-    [self endSearch]; // очистить текст, спрятать клавиатуру, вернуть фокус
-    CGFloat dx = self.side == EPSideLeft ? -30 : 30;
-    [UIView animateWithDuration:0.25 animations:^{ self.card.alpha = 0; self.card.transform = CGAffineTransformScale(CGAffineTransformMakeTranslation(dx, 0), 0.92, 0.92); } completion:^(BOOL f) { if (!self.cardOn) [self unloadCard]; }];
+    [self endSearch]; // очистить поиск, спрятать клавиатуру, вернуть фокус
+    CGFloat tx = self.side == EPSideLeft ? -70 : 70;
+    [UIView animateWithDuration:0.32 delay:0 options:UIViewAnimationOptionCurveEaseInOut | UIViewAnimationOptionBeginFromCurrentState animations:^{
+        self.card.alpha = 0;
+        self.card.transform = CGAffineTransformConcat(CGAffineTransformMakeScale(0.92, 0.92), CGAffineTransformMakeTranslation(tx, 0));
+    } completion:^(BOOL f) { if (!self.cardOn) [self unloadCard]; }];
 }
 - (void)endSearch {
     self.search.text = nil;
