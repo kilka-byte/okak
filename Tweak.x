@@ -53,8 +53,8 @@ typedef NS_ENUM(NSInteger, EPSide) { EPSideLeft = 0, EPSideRight = 1, EPSideBoth
 
 #define EP_LEVEL (UIWindowLevelNormal + 100) // ниже статус-бара и баннеров; если окно не видно, поднять значение
 static NSArray<NSDictionary *> *gApps; // кэш списка [{id,name}], без иконок
-static NSCache *gIcons;                // кэш иконок "bid@size", лимит 80 штук
-static NSCache *EPIcons(void) { static dispatch_once_t t; dispatch_once(&t, ^{ gIcons = [NSCache new]; gIcons.countLimit = 80; }); return gIcons; }
+static NSCache *gIcons;                // кэш иконок "bid@size@стиль", лимит 45 штук
+static NSCache *EPIcons(void) { static dispatch_once_t t; dispatch_once(&t, ^{ gIcons = [NSCache new]; gIcons.countLimit = 45; }); return gIcons; }
 static NSArray *EPSplit(NSString *s) {
     NSMutableArray *a = [NSMutableArray array];
     for (NSString *p in [s componentsSeparatedByCharactersInSet:[NSCharacterSet characterSetWithCharactersInString:@", \n;"]]) if (p.length) [a addObject:p];
@@ -156,6 +156,17 @@ static UIWindowScene *EPFindScene(void) {
     return s;
 }
 
+// Ландшафт по любому из источников: SpringBoard, сцена окна, размер экрана
+static BOOL EPTrimLandscape(void) {
+    UIApplication *app = UIApplication.sharedApplication;
+    SEL s = NSSelectorFromString(@"activeInterfaceOrientation");
+    if ([app respondsToSelector:s] && UIInterfaceOrientationIsLandscape((UIInterfaceOrientation)((NSInteger (*)(id, SEL))objc_msgSend)(app, s))) return YES;
+    UIWindowScene *ws = EPFindScene();
+    if (ws && UIInterfaceOrientationIsLandscape(ws.interfaceOrientation)) return YES;
+    CGSize b = UIScreen.mainScreen.bounds.size;
+    return b.width > b.height;
+}
+
 @interface EPWindow : UIWindow
 @end
 @implementation EPWindow
@@ -208,7 +219,8 @@ static UIWindowScene *EPFindScene(void) {
 @interface EPController : NSObject <UICollectionViewDataSource, UICollectionViewDelegate, UITextFieldDelegate, UIGestureRecognizerDelegate>
 @property (nonatomic, strong) EPWindow *window;
 @property (nonatomic, strong) UIView *dim, *capShadow, *hit;
-@property (nonatomic, strong) UIVisualEffectView *capsule, *panel, *card;
+@property (nonatomic, strong) UIView *capsule;
+@property (nonatomic, strong) UIVisualEffectView *panel, *card;
 @property (nonatomic, strong) UICollectionView *pinned, *grid;
 @property (nonatomic, strong) UISearchTextField *search;
 @property (nonatomic, strong) UILabel *cardOtherCap;
@@ -224,6 +236,7 @@ static UIWindowScene *EPFindScene(void) {
 - (void)start;
 - (void)layout;
 - (void)styleChanged;
+- (void)unloadPanel;
 - (void)rotateToSize:(CGSize)size coordinator:(id<UIViewControllerTransitionCoordinator>)co;
 @end
 
@@ -286,7 +299,7 @@ static __weak UIWindow *gPrevKey; // окно SpringBoard, бывшее ключ
     [self applyState];
 }
 
-// Только события Darwin, никаких таймеров
+// Подписки: блокировка, установка/удаление, ориентация, память (только события, без таймеров)
 - (void)observe {
     __weak EPController *w = self; int t;
     notify_register_dispatch(EP_NOTIFY, &t, dispatch_get_main_queue(), ^(int x) { [w reload]; });
@@ -295,10 +308,12 @@ static __weak UIWindow *gPrevKey; // окно SpringBoard, бывшее ключ
     void (^changed)(int) = ^(int x) { [w appsChanged]; };
     notify_register_dispatch("com.apple.mobile.application_installed", &t, dispatch_get_main_queue(), changed);
     notify_register_dispatch("com.apple.mobile.application_uninstalled", &t, dispatch_get_main_queue(), changed);
+    NSNotificationCenter *nc = NSNotificationCenter.defaultCenter; NSOperationQueue *q = NSOperationQueue.mainQueue;
     [UIDevice.currentDevice beginGeneratingDeviceOrientationNotifications];
-    void (^oc)(NSNotification *) = ^(NSNotification *n) { [w orientationMaybeChanged]; };
-    [NSNotificationCenter.defaultCenter addObserverForName:UIDeviceOrientationDidChangeNotification object:nil queue:NSOperationQueue.mainQueue usingBlock:oc];
-    [NSNotificationCenter.defaultCenter addObserverForName:UIApplicationDidChangeStatusBarOrientationNotification object:nil queue:NSOperationQueue.mainQueue usingBlock:oc];
+    void (^oc)(NSNotification *) = ^(NSNotification *n) { [w orientationChanged]; };
+    for (NSString *name in @[@"SBActiveInterfaceOrientationDidChangeNotification", UIApplicationDidChangeStatusBarOrientationNotification, UIDeviceOrientationDidChangeNotification])
+        [nc addObserverForName:name object:nil queue:q usingBlock:oc];
+    [nc addObserverForName:UIApplicationDidReceiveMemoryWarningNotification object:nil queue:q usingBlock:^(NSNotification *n) { [EPIcons() removeAllObjects]; gApps = nil; }];
 }
 - (void)sleepCheck { // экран погас или устройство заблокировано: UI полностью спит
     uint64_t l = 0, b = 0;
@@ -320,13 +335,14 @@ static __weak UIWindow *gPrevKey; // окно SpringBoard, бывшее ключ
     if (m.count == self.apps.count) return;
     self.apps = m; [self save];
 }
-- (void)appsChanged { // установка/удаление приложения: обновляем кэш
-    [EPIcons() removeAllObjects];
-    EPRefreshApps(^{
-        [self pruneApps];
-        [self.pinned reloadData];
-        if (self.opened) [self resizePanel];
-        if (self.cardOn) { [self refreshItems]; [self.grid reloadData]; }
+- (void)appsChanged { // задержка 1 c: SpringBoard успевает зарегистрировать иконку
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 1 * NSEC_PER_SEC), dispatch_get_main_queue(), ^{
+        [EPIcons() removeAllObjects];
+        EPRefreshApps(^{
+            [self pruneApps];
+            [self.pinned reloadData]; [self resizePanel];
+            if (self.cardOn) { [self refreshItems]; [self.grid reloadData]; }
+        });
     });
 }
 - (void)reload { // изменение настроек из Preferences, без респринга
@@ -348,14 +364,11 @@ static __weak UIWindow *gPrevKey; // окно SpringBoard, бывшее ключ
     self.capShadow.layer.shadowColor = UIColor.blackColor.CGColor; self.capShadow.layer.shadowOpacity = 0.12;
     self.capShadow.layer.shadowOffset = CGSizeMake(0, 1); self.capShadow.layer.shadowRadius = 2;
     [root addSubview:self.capShadow];
-    self.capsule = [[UIVisualEffectView alloc] initWithEffect:[UIBlurEffect effectWithStyle:UIBlurEffectStyleSystemChromeMaterial]];
-    EPStyle(self.capsule, 3); self.capsule.layer.borderWidth = 0; self.capsule.userInteractionEnabled = NO; // без рамки и бликов
-    UIView *tint = [UIView new]; // адаптивная тонировка: на светлом серая, на тёмном приглушённо-светлая
-    tint.backgroundColor = [UIColor.labelColor colorWithAlphaComponent:0.28];
-    tint.frame = self.capsule.contentView.bounds; tint.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
-    [self.capsule.contentView addSubview:tint];
+    self.capsule = [UIView new]; // лёгкий вью без блюра: нулевая нагрузка на GPU в покое
+    self.capsule.backgroundColor = [UIColor.labelColor colorWithAlphaComponent:0.32]; // динамический цвет сам адаптируется к теме
+    self.capsule.layer.cornerCurve = kCACornerCurveContinuous; self.capsule.clipsToBounds = YES; self.capsule.userInteractionEnabled = NO;
     [root addSubview:self.capsule];
-    self.hit = [UIView new]; self.hit.backgroundColor = UIColor.clearColor; // зона касания 24 pt x (stripH + 24)
+    self.hit = [UIView new]; self.hit.backgroundColor = UIColor.clearColor;
     UILongPressGestureRecognizer *lp = [[UILongPressGestureRecognizer alloc] initWithTarget:self action:@selector(capDrag:)];
     lp.minimumPressDuration = 0.35;
     UITapGestureRecognizer *tp = [[UITapGestureRecognizer alloc] initWithTarget:self action:@selector(capTap)];
@@ -516,12 +529,7 @@ static __weak UIWindow *gPrevKey; // окно SpringBoard, бывшее ключ
 - (void)syncStyle { // страховка: у окна с override нет traitCollectionDidChange при смене системной темы
     if (self.theme == 0 && UIScreen.mainScreen.traitCollection.userInterfaceStyle != gStyle) [self styleChanged];
 }
-// ---- ориентация: в альбомной твик полностью выключен ----
-- (BOOL)isLandscapeNow {
-    if (UIInterfaceOrientationIsLandscape(self.window.windowScene.interfaceOrientation)) return YES;
-    CGSize b = [self root].bounds.size;
-    return !self.window.hidden && b.width > b.height; // у скрытого окна bounds устарели, не доверяем им
-}
+- (BOOL)isLandscapeNow { return EPTrimLandscape(); }
 - (void)leaveLandscape { // возврат в портрет: без анимаций перемещения
     [UIView performWithoutAnimation:^{
         [CATransaction begin]; [CATransaction setDisableActions:YES];
@@ -533,13 +541,21 @@ static __weak UIWindow *gPrevKey; // окно SpringBoard, бывшее ключ
     }];
 }
 // У скрытого окна нет layout/rotation колбэков, поэтому выход из альбомной ловим по системным событиям (без таймеров-циклов)
+// Ландшафт: мгновенно всё свернуть и скрыть окно. Портрет: через 0.25 c без анимаций вернуть (проверка повторяется через 0.7 c)
+- (void)orientationChanged {
+    if (!self.window) return;
+    if (EPTrimLandscape()) { if (!self.landscape) [self enterLandscape]; return; }
+    for (NSNumber *d in @[@0.25, @0.7]) dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(d.doubleValue * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{ [self syncOrientation]; });
+}
+- (void)unloadPanel { // панель и стопка выгружаются из памяти, остаётся только полоска
+    [self.panel removeFromSuperview];
+    self.pinned.dataSource = nil; self.pinned.delegate = nil;
+    self.panel = nil; self.pinned = nil; self.editB = nil; self.gridB = nil;
+}
 - (void)syncOrientation {
     if (!self.window) return;
     if ([self isLandscapeNow]) { if (!self.landscape) [self enterLandscape]; }
     else if (self.landscape) [self leaveLandscape];
-}
-- (void)orientationMaybeChanged {
-    for (NSNumber *d in @[@0.6, @1.5]) dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(d.doubleValue * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{ [self syncOrientation]; });
 }
 // ---- закрытие свайпом назад ----
 - (UIPanGestureRecognizer *)backPan {
@@ -576,42 +592,35 @@ static __weak UIWindow *gPrevKey; // окно SpringBoard, бывшее ключ
         for (UIView *v in self.panel.contentView.subviews) { v.alpha = 1; v.transform = CGAffineTransformIdentity; }
     } completion:nil];
 }
+// Зеркальный морфинг: содержимое растворяется, панель (alpha 1) пружинно втягивается в полоску, затем проявляется полоска
 - (void)closePanelAnimated:(BOOL)anim {
     if (!self.opened) return;
-    self.opened = NO; self.closing = YES; self.editing = NO; // closing держит полоску невидимой всю анимацию
+    self.opened = NO; self.closing = YES; self.editing = NO;
     [self hideCard];
-    CGFloat tx = self.side == EPSideLeft ? -110 : 110;
-    void (^a)(void) = ^{ // панель не сжимается (нет белого кадра блюра), а уезжает за край
-        self.panel.transform = CGAffineTransformScale(CGAffineTransformMakeTranslation(tx, 0), 0.94, 0.94);
-        self.panel.alpha = 0; self.dim.alpha = 0;
+    CGRect cf = [self capsuleFrame];
+    NSArray *items = [self.panel.contentView.subviews copy];
+    void (^fin)(BOOL) = ^(BOOL f) {
+        if (self.opened) return; // успели открыть снова
+        [self unloadPanel];
+        self.dim.hidden = YES; self.dim.alpha = 0; self.closing = NO; self.hit.hidden = NO;
+        self.capsule.alpha = self.capShadow.alpha = self.stripA;
     };
-    void (^d)(BOOL) = ^(BOOL f) {
-        if (self.opened) return;
-        self.panel.hidden = YES; self.dim.hidden = YES;
-        self.panel.transform = CGAffineTransformIdentity; self.panel.alpha = 1; self.panel.layer.cornerRadius = 24;
-        for (UIView *v in self.panel.contentView.subviews) { v.transform = CGAffineTransformIdentity; v.alpha = 1; }
-        self.closing = NO; self.hit.hidden = NO;
-        [self refreshButtons];
-        [self layoutCapsule];
-        CGFloat sx = self.side == EPSideLeft ? -12 : 12; // полоска выдвигается от кромки, как Home Indicator
-        self.capsule.alpha = self.capShadow.alpha = 0;
-        self.capsule.transform = self.capShadow.transform = CGAffineTransformMakeTranslation(sx, 0);
-        [UIView animateWithDuration:0.3 delay:0 usingSpringWithDamping:0.8 initialSpringVelocity:0.4 options:0 animations:^{
-            self.capsule.transform = self.capShadow.transform = CGAffineTransformIdentity;
-            self.capsule.alpha = self.capShadow.alpha = self.stripA;
-        } completion:nil];
-    };
-    if (anim) [UIView animateWithDuration:0.28 delay:0 usingSpringWithDamping:0.88 initialSpringVelocity:0.4 options:UIViewAnimationOptionBeginFromCurrentState animations:a completion:d];
-    else { a(); d(YES); }
+    if (!anim) { fin(YES); return; }
+    [UIView animateWithDuration:0.12 animations:^{
+        for (UIView *v in items) { v.alpha = 0; v.transform = CGAffineTransformMakeScale(0.82, 0.82); }
+    }];
+    [UIView animateWithDuration:0.30 delay:0 usingSpringWithDamping:0.86 initialSpringVelocity:0.5 options:UIViewAnimationOptionBeginFromCurrentState animations:^{
+        self.panel.frame = cf; self.panel.layer.cornerRadius = cf.size.width / 2.0; self.dim.alpha = 0;
+    } completion:fin];
+    [UIView animateWithDuration:0.10 delay:0.20 options:UIViewAnimationOptionBeginFromCurrentState animations:^{
+        self.capsule.alpha = self.capShadow.alpha = self.stripA;
+    } completion:nil];
 }
-- (void)collapseNow { // мгновенно, без анимаций
+- (void)collapseNow {
     self.opened = NO; self.closing = NO; self.editing = NO; self.cardOn = NO;
-    [self unloadCard];
-    self.panel.hidden = YES; self.dim.hidden = YES; self.dim.alpha = 0; self.hit.hidden = NO;
-    self.panel.transform = CGAffineTransformIdentity; self.panel.alpha = 1;
-    for (UIView *v in self.panel.contentView.subviews) { v.transform = CGAffineTransformIdentity; v.alpha = 1; }
+    [self unloadCard]; [self unloadPanel];
+    self.dim.hidden = YES; self.dim.alpha = 0; self.hit.hidden = NO;
     self.capsule.alpha = self.capShadow.alpha = self.stripA;
-    [self refreshButtons];
 }
 - (void)dimTapped { [self closePanelAnimated:YES]; }
 
@@ -642,7 +651,7 @@ static __weak UIWindow *gPrevKey; // окно SpringBoard, бывшее ключ
     for (UIView *v in @[tf, self.cardOtherCap, self.grid]) [self.card.contentView addSubview:v];
     [[self root] addSubview:self.card];
     [self refreshItems];
-    if (!gApps) EPRefreshApps(^{ [self refreshItems]; [self.grid reloadData]; });
+    EPRefreshApps(^{ [self refreshItems]; [self.grid reloadData]; }); // обновляем список при каждом открытии карточки
 }
 - (void)layoutCard {
     if (!self.card) return;
