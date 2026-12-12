@@ -61,6 +61,8 @@
 				<string>Dark</string>
 				<string>Scheduled</string>
 			</array>
+			<key>id</key>
+			<string>THEME_CELL</string>
 		</dict>
 		<dict>
 			<key>cell</key>
@@ -75,6 +77,8 @@
 			<false/>
 			<key>PostNotification</key>
 			<string>com.ilya.edgepanel/prefschanged</string>
+			<key>id</key>
+			<string>LARGE_ICONS_CELL</string>
 		</dict>
 		<dict>
 			<key>cell</key>
